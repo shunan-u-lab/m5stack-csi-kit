@@ -159,7 +159,7 @@ def run(exe: Path, sec: int, start: int, rec: bool,
         *nodes: tuple[int, int, int, int]) -> list[str]:
     """動かして [時計の差の最大 us, 基準の機の数, 時計を始めた機, 時刻が戻った回数, …] を返す."""
     args = [str(x) for x in (sec, start, int(rec), *(v for n in nodes for v in n))]
-    return subprocess.run([str(exe), *args], check=True, capture_output=True, text=True,
+    return subprocess.run([str(exe), *args], check=True, capture_output=True, encoding="utf-8",
                           timeout=BUILD_TIMEOUT_SEC).stdout.split()
 
 
@@ -184,7 +184,7 @@ def test_returning_node_does_not_disturb_the_others(sim: Path) -> None:
     for k in range(60):
         nodes = ((1, 0, 0, 30_000 + 37 * k), (4000, 0, 0, 0), (8000, 0, 0, 0))
         args = [str(x) for x in (50, 20, 1, *(v for n in nodes for v in n))]
-        out = subprocess.run([str(sim), *args], check=True, capture_output=True, text=True,
+        out = subprocess.run([str(sim), *args], check=True, capture_output=True, encoding="utf-8",
                              env={**os.environ, "SIM_SEED": str(k)},
                              timeout=BUILD_TIMEOUT_SEC).stdout.split()
         assert out[0] != "split" and out[1] == "1"
@@ -205,7 +205,7 @@ def test_reference_out_of_range_for_ten_seconds(sim: Path) -> None:
 def test_each_node_has_its_own_turn(sim: Path, args: tuple[int, ...], want: str) -> None:
     """機ごとに送る時刻がずれ、同じ番号では二度と送らない."""
     out = subprocess.run([str(sim), "slot", *map(str, args)], check=True, capture_output=True,
-                         text=True, timeout=BUILD_TIMEOUT_SEC).stdout
+                         encoding="utf-8", timeout=BUILD_TIMEOUT_SEC).stdout
     assert out == want
 
 
@@ -213,7 +213,7 @@ def test_timestamp_offset_ignores_late_seconds(sim: Path) -> None:
     """遅れの大きい 1 秒があっても換算値は動かず、無線の時計が数え直したら追いかける."""
     delays = [40, 20, 300, 90, 25, 90_000, 90_010]
     out = subprocess.run([str(sim), "ts", *map(str, delays)], check=True, capture_output=True,
-                         text=True, timeout=BUILD_TIMEOUT_SEC).stdout.split()
+                         encoding="utf-8", timeout=BUILD_TIMEOUT_SEC).stdout.split()
     assert [int(x) for x in out] == [40, 20, 20, 20, 20, 90_000, 90_000]
 
 
