@@ -21,13 +21,19 @@
 //   初期化前の状態に戻った（電源の瞬断などでカードがリセットされた疑い）と読む
 // - 失敗・再起動からの再開を「出来事」として NVS に残す（直近 EVENT_SLOTS 件。カードが書けなくても残る）。
 //   PC から SDEVENTS で読む。セッションごとに残す数に上限（失敗が続いても NVS を書き続けない）
-// - CSI_SD=1 のビルド（platformio.ini の m5stack-r2）だけで有効
+// - CSI_SD=1 のビルドだけで有効
+// - CSI_SD_FRAMED=1（csi-node）: 行の代わりに、長さを付けた塊を流す。詰めた形式（.csb）は文字でない値も含むため、
+//   1 バイトの印では切り替えの位置を区別できない。0（csi-rx）では今までの流し方のまま
 #pragma once
 
 #include <Arduino.h>
 
 #ifndef CSI_SD
 #define CSI_SD 0
+#endif
+
+#ifndef CSI_SD_FRAMED
+#define CSI_SD_FRAMED 0
 #endif
 
 #if CSI_SD
@@ -152,8 +158,12 @@ bool failed();
 
 bool recording();
 
-// 1 行（改行つき）を書き込みの待ち行列に置く（待たない）。セッション外・あふれは何もしない（あふれは数える）。
-void append(const char *data, size_t len);
+// 1 行（改行つき。CSI_SD_FRAMED なら任意の塊）を書き込みの待ち行列に置く（待たない）。
+// 置けたら true。セッション外・あふれは何もせず false（あふれは dropped_lines に数える）。
+bool append(const char *data, size_t len);
+
+// 次に開くファイルの拡張子（"csv" か "csb"。既定 csv）。セッション外で呼ぶ。
+void set_extension(const char *ext);
 
 Status status();
 
@@ -175,7 +185,9 @@ bool list(Print &out);
 // PC の返事を待つ: "K" = 次へ、"R" = 同じ塊をもう一度、"Q" = やめる。ACK_TIMEOUT_MS 返事がなければやめる。
 // PC が受け取れる速さに合わせるので、シリアルの上限の速さで流し続けて取りこぼすことがない
 // （2026-10-07: 流し続ける方式では 4 KB の塊がときどき壊れ、送り直しも前の残りと混ざった）。
-// feed は待つ間も呼ぶ（ウォッチドッグに知らせる）。送ったバイト数を返す（失敗・中断は -1）。
+// feed は待つ間も呼ぶ（ウォッチドッグに知らせる）。送ったバイト数を返す（読めないときは -1。
+// 途中でやめたときは "# sd get abort" の行を出して SEND_ABORTED）。
+constexpr int64_t SEND_ABORTED = -2;
 int64_t send(const char *name, uint32_t offset, Stream &io, void (*feed)());
 
 // 消したファイルの大きさと、消す前後の空き（FatFs の数え。2026-10-10: 24 本を消しても空きが増えず、

@@ -15,13 +15,14 @@ uv run python scripts/make_dist.py             # 書き込み用の .bin を out
 uv run csikit doctor                           # 実機の点検
 uv run csikit channel 6 / txpower 8 / unpair    # 受信機経由で 2 台に命令（src/csikit/control.py）
 uv run csikit flash --group / mesh status       # グループの登録・様子（src/csikit/group.py・mesh.py）
+uv run csikit mesh start / stop / mark / check  # 全機の SD の記録・印・照合（src/csikit/mesh.py・reception.py）
 ```
 
 ## Architecture
 
 ```
 firmware/         送信機（csi-tx）・受信機（csi-rx）・送受を兼ねる機（csi-node・ADR 0010）・共有部品（shared）。命令と出力の形式は各 README
-src/csikit/       PC 側。cli（入口）・ports（ポートと WHO）・pairing（PAIRSET）・control（CH・TXPS・PAIRCLEAR）・flash・doctor・io・meta ほか
+src/csikit/       PC 側。cli（入口）・ports（ポートと WHO）・pairing（PAIRSET）・control（CH・TXPS・PAIRCLEAR）・flash・doctor・io・meta・packed（SD の詰めた形式）ほか
 scripts/          記録・取り込み・圧縮・配布用 .bin の作成
 examples/meta/    メタデータの雛形と記入例（テストもここを読む）
 examples/tutorial/ チュートリアルの図を作る実機なしの例

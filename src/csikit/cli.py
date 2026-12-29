@@ -10,6 +10,9 @@
     uv run csikit unpair                     # 組（相手の MAC と鍵）を消す（人に渡す前に）
     uv run csikit flash --group              # 送受を兼ねるファームを全機に書き、グループに登録する
     uv run csikit mesh status                # グループの全機が電波で見えるか
+    uv run csikit mesh start / stop          # 全機の SD の記録を始める / 止める
+    uv run csikit mesh mark door             # 全機の記録に印（door）を付ける
+    uv run csikit mesh check <記録.csv> …    # 取り込んだ記録の、無い行の理由を数える
     uv run csikit mesh role rx --port …      # その 1 台は電波を出さず、受けるだけにする
 
 ポートは指定しなければ ``WHO`` で探す。どの命令も受信機をリセットしない（record は ``--reset`` を
@@ -25,10 +28,21 @@ from __future__ import annotations
 import argparse
 import importlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
-from csikit import control, doctor, flash, group, mesh, meta, pairing, ports
+from csikit import (
+    control,
+    doctor,
+    flash,
+    group,
+    io,
+    mesh,
+    meta,
+    pairing,
+    ports,
+    reception,
+)
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 
@@ -196,6 +210,10 @@ REASON_HINTS = {
     "lost_nodes": "切り替えた後、合図の届かない機があります。"
                   "見失った機は、仲間を探して後から追いつきます（最大 2 分ほど）。"
                   "uv run csikit mesh status で確かめてください",
+    "already_recording": "もう記録中です。止めるのは uv run csikit mesh stop",
+    "not_recording": "記録していません。始めるのは uv run csikit mesh start",
+    "recording": "記録中は変えられません。先に uv run csikit mesh stop",
+    "joining": "起動した直後で、仲間の合図を待っています。数秒おいてもう一度",
 }
 
 
@@ -230,19 +248,115 @@ def grouped_node(port: str | None) -> ports.Board | None:
     return next((b for b in found if b.role == "node" and b.paired), None)
 
 
-def cmd_mesh_status(args: argparse.Namespace) -> int:
-    """グループの全機が電波で見えるかを出す."""
-    board = grouped_node(args.port)
+SD_NAMES = {"no_card": "カードなし", "ready": "待機", "recording": "記録中",
+            "error": "書けない（立て直し中）"}
+
+
+def need_grouped_node(port: str | None) -> ports.Board:
+    """グループに登録済みの csi-node を 1 台選ぶ.
+
+    Raises:
+        CliError: 見つからない。
+    """
+    board = grouped_node(port)
     if board is None:
         raise CliError("グループに登録した基板が見つかりません。"
                        "uv run csikit doctor で確認してください")
+    return board
+
+
+def cmd_mesh_start(args: argparse.Namespace) -> int:
+    """全機の SD の記録を始める."""
+    reply = mesh.start(need_grouped_node(args.port))
+    if not reply.ok:
+        print(refused(reply), file=sys.stderr)
+        return 1
+    f = reply.fields
+    print(f"記録を始めました（sid {f.get('sid')}。SD に記録中の機番号: {f.get('recording')}）")
+    problems = [(f.get("no_card", "-"), "SD カードが無いので、記録しない機番号"),
+                (f.get("error", "-"), "SD に書けない機番号"),
+                (f.get("missing", "-"), "開始を受け取った返事が無い機番号（届けば後から始めます）")]
+    for nodes, text in problems:
+        if nodes != "-":
+            print(f"注意: {text}: {nodes}", file=sys.stderr)
+    return 0 if f.get("recording", "-") != "-" else 1
+
+
+def cmd_mesh_stop(args: argparse.Namespace) -> int:
+    """全機の SD の記録を止める."""
+    reply = mesh.stop(need_grouped_node(args.port))
+    if not reply.ok:
+        print(refused(reply), file=sys.stderr)
+        return 1
+    print(f"記録を止めました（sid {reply.fields.get('sid')}。約 3 秒後にファイルが閉じます）")
+    if (missing := reply.fields.get("missing", "-")) != "-":
+        print(f"注意: 停止を受け取った返事が無い機番号: {missing}"
+              "（電波が届く所に戻れば止まります）", file=sys.stderr)
+    return 0
+
+
+def cmd_mesh_mark(args: argparse.Namespace) -> int:
+    """全機の記録に印を付ける."""
+    reply = mesh.mark(need_grouped_node(args.port), args.label)
+    if not reply.ok:
+        print(refused(reply), file=sys.stderr)
+        return 1
+    print(f"印 {args.label} を付けました（番号 {reply.fields.get('ev')}・"
+          f"届いた機番号 {reply.fields.get('ok')}）")
+    if (missing := reply.fields.get("missing", "-")) != "-":
+        print(f"注意: 印が届かなかった機番号: {missing}", file=sys.stderr)
+    return 0
+
+
+def read_all(paths: Sequence[Path]) -> Iterator[str]:
+    """記録の行を、ファイルの順につなげて返す."""
+    for path in paths:
+        with io.open_rx_text(path) as f:
+            yield from f
+
+
+def cmd_mesh_check(args: argparse.Namespace) -> int:
+    """取り込んだ記録の、無い行の理由を数える."""
+    failed = 0
+    sessions: dict[tuple[str, ...], list[Path]] = {}
+    for path in sorted(args.csv, key=lambda p: p.name):  # 名前の順 = 記録の順
+        try:
+            sessions.setdefault(reception.session_key(path), []).append(path)
+        except (OSError, ValueError) as e:
+            print(f"{path.name}: 読めません: {e}", file=sys.stderr)
+            failed += 1
+    for paths in sessions.values():
+        name = paths[0].name + (f" ほか {len(paths) - 1} 個" if len(paths) > 1 else "")
+        try:
+            result = reception.audit(read_all(paths))
+        except (OSError, ValueError, KeyError) as e:
+            print(f"{name}: 照合できません: {e}", file=sys.stderr)
+            failed += 1
+            continue
+        print(name)
+        for p in result.paths:
+            restarts = f"・送信機の再起動 {p.boots - 1} 回" if p.boots > 1 else ""
+            print(f"  N{p.tx} から: 行 {p.stored}/{p.sent}  受けた印が無い {p.missed}"
+                  f"（{p.missed / p.sent:.1%}）  省いた {p.skipped}  失った {p.lost}"
+                  f"{f'  記録が途切れた間 {p.gap}' if p.gap else ''}{restarts}")
+        print(f"  説明のつかない差: {result.unexplained}")
+        failed += result.unexplained > 0
+    return 1 if failed else 0
+
+
+def cmd_mesh_status(args: argparse.Namespace) -> int:
+    """グループの全機が電波で見えるかを出す."""
+    board = need_grouped_node(args.port)
     st = mesh.status(board)
     print(f"N{st.node}（{board.port}）から見たグループ {board.gid}: "
-          f"{sum(p.state == 'ok' for p in st.peers) + 1}/{st.nodes} 台・ch{st.channel}")
+          f"{sum(p.state == 'ok' for p in st.peers) + 1}/{st.nodes} 台・ch{st.channel}"
+          f"・{f'記録中（sid {st.sid}）' if st.recording else '記録していない'}")
+    print(f"  N{st.node}: この機  SD {SD_NAMES.get(st.sd, st.sd)}  日時 {st.now}")
     names = {"ok": "見える", "lost": "見失った", "never": "まだ見えない"}
     for p in st.peers:
         detail = ("" if p.state == "never" else
-                  f"  RSSI {p.rssi_dbm} dBm  欠け {p.loss_ratio:.1%}  合図 {p.heard_ms} ms 前")
+                  f"  RSSI {p.rssi_dbm} dBm  欠け {p.loss_ratio:.1%}  合図 {p.heard_ms} ms 前"
+                  f"  SD {SD_NAMES.get(p.sd, p.sd)}")
         print(f"  N{p.node}: {names.get(p.state, p.state)}{detail}")
     if not st.complete:
         print("見えない機は、電源・距離・登録（csikit doctor）を確かめてください", file=sys.stderr)
@@ -352,35 +466,46 @@ def cmd_monitor(args: argparse.Namespace) -> int:
         raise CliError(str(e)) from e
 
 
-def record_targets(args: argparse.Namespace) -> tuple[str, str | None]:
-    """記録する受信機のポートと、見つかれば送信機のファームの版.
+def record_targets(args: argparse.Namespace) -> tuple[str, str | None, bool]:
+    """記録する受信機のポートと、見つかれば送信機のファームの版、グループの機（csi-node）か.
 
     ポートの指定が無ければ 1 回探して両方を見る。送信機が PC につながっていない・
     ポートを指定したときは、送信機の版は None（下書きでは ``unknown`` のまま）。
     """
     if args.port:
-        print(f"受信機（R1）: {args.port}", file=sys.stderr)
-        return args.port, None
+        try:
+            board = ports.identify(args.port)
+        except OSError:
+            board = None  # 開けない理由は、記録のスクリプトが改めて示す
+        name = doctor.board_name(board) if board is not None else "受信機（R1）"
+        print(f"{name}: {args.port}", file=sys.stderr)
+        return args.port, None, board is not None and board.role == "node" and bool(board.paired)
     boards, silent = ports.find_boards(ports.list_ports())
     rx = require_role(boards, silent, "rx")
-    print(f"受信機（R1）: {rx.port}", file=sys.stderr)
+    print(f"{doctor.board_name(rx)}: {rx.port}", file=sys.stderr)
+    if rx.role == "node":
+        return rx.port, None, bool(rx.paired)
     tx = ports.pick_role(boards, "tx")
     if tx is None or tx.fw == meta.UNKNOWN:
         print("送信機の版は分かりません（PC につながっていない）。下書きでは unknown になります",
               file=sys.stderr)
-        return rx.port, None
+        return rx.port, None, False
     print(f"送信機（T1）: {tx.port}  fw={tx.fw}（メタデータの下書きに入れます）", file=sys.stderr)
-    return rx.port, tx.fw
+    return rx.port, tx.fw, False
 
 
 def cmd_record(args: argparse.Namespace) -> int:
     """記録（既定はリセットしない）."""
-    port, tx_fw = record_targets(args)
+    port, tx_fw, is_node = record_targets(args)
     extra = ["--duration", str(args.duration), "--label", args.label, "--port", port]
     if tx_fw is not None:
         extra += ["--tx-fw", tx_fw]
     if not args.reset:
         extra.append("--no-reset")
+    if is_node:
+        extra.append("--mesh")
+        if args.no_sd:
+            extra.append("--no-sd")
     return run_script("capture_csi", [*extra, *args.rest])
 
 
@@ -424,6 +549,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reset", action="store_true",
                    help="記録の初めに受信機をリセットする（起動時の表示も記録に残る。"
                         "SD に記録中は使わない）")
+    p.add_argument("--no-sd", action="store_true",
+                   help="グループの機でも、全機の SD の記録を始めない（USB だけに記録する）")
     p.set_defaults(func=cmd_record, passthrough=True)  # 知らない引数はスクリプトにそのまま渡す
 
     p = sub.add_parser("channel", help="2 台のチャンネルを変える（受信機から送信機へ無線で伝える）")
@@ -439,11 +566,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", help="受信機のポート（既定: WHO で探す）")
     p.set_defaults(func=cmd_txpower)
 
-    p = sub.add_parser("mesh", help="グループ（csi-node）の様子を見る・役割を決める")
+    p = sub.add_parser("mesh", help="グループ（csi-node）の様子・記録の開始と停止・印・役割")
     mesh_sub = p.add_subparsers(dest="mesh_command", required=True)
     m = mesh_sub.add_parser("status", help="グループの全機が電波で見えるか")
     m.add_argument("--port", help="つないだ 1 台のポート（既定: WHO で探す）")
     m.set_defaults(func=cmd_mesh_status)
+    m = mesh_sub.add_parser("start", help="全機の SD の記録を始める")
+    m.add_argument("--port", help="つないだ 1 台のポート（既定: WHO で探す）")
+    m.set_defaults(func=cmd_mesh_start)
+    m = mesh_sub.add_parser("stop", help="全機の SD の記録を止める")
+    m.add_argument("--port", help="つないだ 1 台のポート（既定: WHO で探す）")
+    m.set_defaults(func=cmd_mesh_stop)
+    m = mesh_sub.add_parser("mark", help="全機の記録に印を付ける")
+    m.add_argument("label", nargs="?", default=mesh.DEFAULT_LABEL,
+                   help="印の名前（英数字・_・- で 24 文字まで）")
+    m.add_argument("--port", help="つないだ 1 台のポート（既定: WHO で探す）")
+    m.set_defaults(func=cmd_mesh_mark)
+    m = mesh_sub.add_parser("check", help="取り込んだ記録の、無い行の理由を数える")
+    m.add_argument("csv", nargs="+", type=Path, help="記録（.csv か .csv.zst）")
+    m.set_defaults(func=cmd_mesh_check)
     m = mesh_sub.add_parser("role",
                             help="1 台の役割を決める（both 送受・tx 送信だけ・rx 受信だけ）")
     m.add_argument("duty", choices=mesh.DUTIES)

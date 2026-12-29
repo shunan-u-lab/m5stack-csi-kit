@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <SD.h>
 #include <SPI.h>
+#include <dirent.h>
 #include <errno.h>
 #include <freertos/queue.h>
 #include <freertos/stream_buffer.h>
@@ -59,7 +60,16 @@ constexpr uint32_t MAX_RESEND = 10;       // 同じ塊を送り直す上限
 // 切り替えの印（リングバッファに置く 1 バイト。出力は ASCII の行なので本文には現れない）。
 // バイト数で境目を数えると、xStreamBufferReset（待っているタスクがいると失敗する）でずれるので、印を流す
 constexpr uint8_t ROTATE_MARK = 0x00;
+#if CSI_SD_FRAMED
+constexpr size_t ROTATE_HEADER_MAX = 4096;  // 切り替えの見出し [byte]（詰めた形式の 1 ブロック）
+// 塊の前に付ける長さ（2 バイト・リトルエンディアン）。次の 2 つの値は長さではなく印
+constexpr size_t FRAME_HEAD = 2;               // [byte]
+constexpr uint16_t FRAME_ROTATE = 0xFFFF;
+constexpr uint16_t FRAME_SESSION = 0xFFFE;
+constexpr size_t FRAME_MAX = 8192;             // 1 塊の上限 [byte]
+#else
 constexpr size_t ROTATE_HEADER_MAX = 1536;  // 切り替えの見出し [byte]（main.cpp の SD_HEADER_MAX と同じ）
+#endif
 // セッションの開始の印（start が流す 1 バイト）。書き込みのタスクはこの印を読むまで、手元やバッファに残った
 // 前のセッションの分を捨てる。2026-10-10: 立て直しの直後に、前のセッションの残り（488 バイト）が新しいファイルに
 // 書かれ、数えていない分だけカード上が長くなって sync_lag でもう一度立て直していた（xStreamBufferReset は
@@ -102,10 +112,14 @@ uint32_t g_session_events = 0;            // このセッションで待ち行�
 char g_rotate_header[ROTATE_HEADER_MAX];  // 次のファイルの見出し（rotate が書き、書き込みのタスクが読む）
 size_t g_rotate_header_len = 0;
 
+char g_ext[4] = "csv";                    // 次に開くファイルの拡張子
+
 uint32_t session_number(const char *name);
 
 // 流した開始の印のうち、書き込みのタスクがまだ読んでいない数。0 でない間は、書かずに捨てる
 std::atomic<uint32_t> g_marks_pending{0};
+std::atomic<uint32_t> g_ring_in{0};   // 待ち行列に置いた量の累計 [byte]（あふれたら 0 に戻る。差だけを見る）
+std::atomic<uint32_t> g_ring_out{0};  // 書き込みのタスクが処理し終えた量の累計 [byte]
 std::atomic<uint32_t> g_fault_writes{0};  // わざと失敗させる残りの書き込みの数（SDFAULT。試験用）
 
 // ドライバの書き込みを 1 回試す（失敗の注入が残っていれば、カードに触らずに失敗にする）
@@ -303,9 +317,12 @@ uint64_t measure_free() {
   return free_b;
 }
 
-// "S0001.csv" の番号（違う名前は 0）。
+// "S0001.csv"・"S0001.csb" の番号（違う名前は 0）。
 uint32_t session_number(const char *name) {
-  if (name[0] != 'S' || strlen(name) != 9 || strcmp(name + 5, ".csv") != 0) return 0;
+  if (name[0] != 'S' || strlen(name) != 9 ||
+      (strcmp(name + 5, ".csv") != 0 && strcmp(name + 5, ".csb") != 0)) {
+    return 0;
+  }
   uint32_t n = 0;
   for (int i = 1; i <= 4; i++) {
     if (name[i] < '0' || name[i] > '9') return 0;
@@ -347,16 +364,19 @@ bool write_out(const uint8_t *data, size_t n) {
 }
 
 // /CSI にある通し番号の最大（SPI バスの鍵を持って呼ぶ）。
+// 名前だけを読む。openNextFile はファイルを 1 つずつ開くので、数が増えると急に遅くなり、
+// 記録の開始が全機で揃わなくなった（2026-12-29。約 60 個で 0.5 秒）
 uint32_t max_session_on_card() {
   uint32_t max_n = 0;
-  File dir = SD.open(DIR);
-  if (dir) {
-    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-      const uint32_t n = session_number(f.name());
+  char path[32];
+  snprintf(path, sizeof(path), "%s%s", MOUNT, DIR);
+  auto *dir = opendir(path);
+  if (dir != nullptr) {
+    while (const dirent *e = readdir(dir)) {
+      const uint32_t n = session_number(e->d_name);
       if (n > max_n) max_n = n;
-      f.close();
     }
-    dir.close();
+    closedir(dir);
   }
   return max_n;
 }
@@ -367,9 +387,13 @@ bool open_session_file(uint32_t n, char *name) {
     set_error("too_many_sessions");
     return false;
   }
-  snprintf(name, NAME_LEN, "S%04lu.csv", static_cast<unsigned long>(n));
+  snprintf(name, NAME_LEN, "S%04lu.%s", static_cast<unsigned long>(n), g_ext);
   char path[32];
   snprintf(path, sizeof(path), "%s/%s", DIR, name);
+  if (SD.exists(path)) {  // 番号を読み違えても、前の記録に上書きしない
+    set_error("name_in_use");
+    return false;
+  }
   g_file = SD.open(path, FILE_WRITE);
   if (!g_file) {
     set_error("open_failed");
@@ -393,9 +417,13 @@ void rotate_file() {
     g_file.close();
     g_open = false;
     uint32_t n = session_number(prev) + 1;
-    char path[32];
-    snprintf(path, sizeof(path), "%s/S%04lu.csv", DIR, static_cast<unsigned long>(n));
-    if (SD.exists(path)) n = max_session_on_card() + 1;  // 番号が埋まっていれば（通常は来ない）最大の次
+    bool used = false;
+    for (const char *ext : {"csv", "csb"}) {
+      char path[32];
+      snprintf(path, sizeof(path), "%s/S%04lu.%s", DIR, static_cast<unsigned long>(n), ext);
+      used = used || SD.exists(path);
+    }
+    if (used) n = max_session_on_card() + 1;  // 番号が埋まっていれば（通常は来ない）最大の次
     ok = open_session_file(n, name);
     if (ok) {
       g_file.write(reinterpret_cast<const uint8_t *>(g_rotate_header), g_rotate_header_len);
@@ -420,6 +448,17 @@ void rotate_file() {
   // 開けなければ failed() になり、main が立て直す（新しいセッションを開く）
 }
 
+// 切り替えの印を読んだ（書き込みのタスクから）。切り替えたら true
+bool handle_rotate_mark() {
+  if (g_marks_pending.load() > 0) return false;  // 前のセッションの切り替えの印は無視する
+  portENTER_CRITICAL(&g_status_mux);
+  const bool pending = g_status.rotate_pending;
+  portEXIT_CRITICAL(&g_status_mux);
+  if (!pending) return false;  // 前のセッションの残りの印（打ち切りの後など）は無視する
+  rotate_file();
+  return true;
+}
+
 // 書き込みのタスク: リングバッファから塊を取り出して書き、1 秒ごとに確定する。切り替えの印があれば、
 // 印の前までを今のファイルに、後ろを次のファイルに書く。
 void writer_task(void *arg) {
@@ -433,6 +472,39 @@ void writer_task(void *arg) {
     const size_t n = xStreamBufferReceive(g_ring, g_chunk, CHUNK, RECV_WAIT);
     bool short_write = false;
     size_t off = 0;
+#if CSI_SD_FRAMED
+    // 長さ → 中身 の順に読む。塊も長さも、1 回に受け取った分の境目をまたぐことがある
+    static uint8_t s_head[FRAME_HEAD];
+    static size_t s_head_n = 0;
+    static size_t s_left = 0;  // 今の塊の残り [byte]
+    while (off < n) {
+      if (s_left > 0) {
+        const size_t take = s_left < n - off ? s_left : n - off;
+        if (!short_write) {  // 失敗した後も、区切りを見失わないように読み進める（書かない）
+          dirty = true;
+          short_write = !write_out(g_chunk + off, take);
+        }
+        off += take;
+        s_left -= take;
+        continue;
+      }
+      s_head[s_head_n++] = g_chunk[off++];
+      if (s_head_n < FRAME_HEAD) continue;
+      s_head_n = 0;
+      const uint16_t v = static_cast<uint16_t>(s_head[0] | s_head[1] << 8);
+      if (v == FRAME_SESSION) {  // ここから後ろが新しいセッションの分
+        g_marks_pending.fetch_sub(1);
+        short_write = false;
+      } else if (v == FRAME_ROTATE) {
+        if (handle_rotate_mark()) {
+          last_flush = millis();
+          dirty = false;
+        }
+      } else {
+        s_left = v;
+      }
+    }
+#else
     while (off < n) {
       const uint8_t *seg = g_chunk + off;
       size_t len = 0;  // 次の印（切り替え・開始）までの長さ
@@ -451,16 +523,13 @@ void writer_task(void *arg) {
         g_marks_pending.fetch_sub(1);
         continue;
       }
-      if (g_marks_pending.load() > 0) continue;  // 前のセッションの切り替えの印は無視する
-      portENTER_CRITICAL(&g_status_mux);
-      const bool pending = g_status.rotate_pending;
-      portEXIT_CRITICAL(&g_status_mux);
-      if (pending) {  // 前のセッションの残りの印（打ち切りの後など）は無視する
-        rotate_file();
+      if (handle_rotate_mark()) {
         last_flush = millis();  // 前のファイルは閉じるときに、次は見出しの後に確定した
         dirty = false;
       }
     }
+#endif
+    g_ring_out += n;
     if (short_write) continue;
     if (dirty && millis() - last_flush >= FLUSH_MS) {
       lock_bus();
@@ -515,7 +584,32 @@ bool mount_card() {
   return ok;
 }
 
+// 印を流す（g_append_lock を持って呼ぶ）。場所が空くのを wait まで待つ
+bool send_mark(bool session, TickType_t wait) {
+#if CSI_SD_FRAMED
+  const uint16_t v = session ? FRAME_SESSION : FRAME_ROTATE;
+  const uint8_t mark[FRAME_HEAD] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8)};
+  const TickType_t t0 = xTaskGetTickCount();
+  while (xStreamBufferSpacesAvailable(g_ring) < sizeof(mark)) {  // 半分だけ入るのを防ぐ
+    if (xTaskGetTickCount() - t0 >= wait) return false;
+    vTaskDelay(1);
+  }
+  const size_t sent = xStreamBufferSend(g_ring, mark, sizeof(mark), 0);
+  g_ring_in += sent;
+  return sent == sizeof(mark);
+#else
+  const size_t sent = xStreamBufferSend(g_ring, session ? &SESSION_MARK : &ROTATE_MARK, 1, wait);
+  g_ring_in += sent;
+  return sent == 1;
+#endif
+}
+
 }  // namespace
+
+void set_extension(const char *ext) {
+  strncpy(g_ext, ext, sizeof(g_ext) - 1);
+  g_ext[sizeof(g_ext) - 1] = '\0';
+}
 
 bool begin(SemaphoreHandle_t bus_lock) {
   g_bus = bus_lock;
@@ -637,7 +731,7 @@ bool start(const char *header, size_t header_len, char *name_out, size_t name_le
   unlock_bus();
   // 開始の印を流す。受け付ける（g_accept）前に流すので、新しい行はすべて印の後ろに並ぶ
   xSemaphoreTake(g_append_lock, portMAX_DELAY);
-  const bool marked = xStreamBufferSend(g_ring, &SESSION_MARK, 1, SESSION_MARK_WAIT) == 1;
+  const bool marked = send_mark(true, SESSION_MARK_WAIT);
   xSemaphoreGive(g_append_lock);
   if (!marked) {  // バッファが前の分で埋まったまま（書き込みのタスクが動いていない）。始めない
     lock_bus();
@@ -669,12 +763,12 @@ bool rotate(const char *header, size_t header_len) {
   memcpy(g_rotate_header, header, header_len);
   g_rotate_header_len = header_len;
   xSemaphoreTake(g_append_lock, portMAX_DELAY);  // 行の途中に印が入らないように（append と同じ鍵）
-  bool ok = xStreamBufferSpacesAvailable(g_ring) >= 1;
+  bool ok = xStreamBufferSpacesAvailable(g_ring) >= 2;
   if (ok) {
     portENTER_CRITICAL(&g_status_mux);
     g_status.rotate_pending = true;
     portEXIT_CRITICAL(&g_status_mux);
-    ok = xStreamBufferSend(g_ring, &ROTATE_MARK, 1, 0) == 1;
+    ok = send_mark(false, 0);
     if (!ok) {
       portENTER_CRITICAL(&g_status_mux);
       g_status.rotate_pending = false;
@@ -689,7 +783,11 @@ void stop() {
   if (!g_accept) return;
   g_accept = false;  // これ以上は置かない
   const uint32_t t0 = millis();
-  while (xStreamBufferBytesAvailable(g_ring) > 0 && millis() - t0 < STOP_DRAIN_MS) {
+  xSemaphoreTake(g_append_lock, portMAX_DELAY);  // 置きかけの分を置き終えさせる
+  xSemaphoreGive(g_append_lock);
+  // バッファが空かだけを見ると、書き込みのタスクが取り出してまだ書いていない分を捨ててしまう
+  // （2026-12-29: 最後の "# sd stop" の行などが欠けた）。書き終えた量で待つ
+  while (g_ring_out.load() != g_ring_in.load() && millis() - t0 < STOP_DRAIN_MS) {
     csi_boot::wait_ms(10);  // loop から呼ぶので、待つ間もウォッチドッグに知らせる
   }
   lock_bus();
@@ -699,7 +797,7 @@ void stop() {
     g_open = false;
   }
   unlock_bus();
-  if (xStreamBufferBytesAvailable(g_ring) > 0) set_error("stop_not_drained");
+  if (g_ring_out.load() != g_ring_in.load()) set_error("stop_not_drained");
   portENTER_CRITICAL(&g_status_mux);
   g_status.recording = false;
   portEXIT_CRITICAL(&g_status_mux);
@@ -708,21 +806,34 @@ void stop() {
 
 bool recording() { return g_accept; }
 
-void append(const char *data, size_t len) {
-  if (!g_accept || len == 0) return;
+bool append(const char *data, size_t len) {
+  if (!g_accept || len == 0) return false;
+#if CSI_SD_FRAMED
+  if (len > FRAME_MAX) return false;
+  const uint8_t head[FRAME_HEAD] = {static_cast<uint8_t>(len), static_cast<uint8_t>(len >> 8)};
+  const size_t need = len + sizeof(head);
+#else
+  const size_t need = len;
+#endif
+  bool ok = false;
   xSemaphoreTake(g_append_lock, portMAX_DELAY);
-  if (xStreamBufferSpacesAvailable(g_ring) < len) {
+  if (xStreamBufferSpacesAvailable(g_ring) < need) {
     portENTER_CRITICAL(&g_status_mux);
     g_status.dropped_lines++;
     portEXIT_CRITICAL(&g_status_mux);
   } else {
-    xStreamBufferSend(g_ring, data, len, 0);
+#if CSI_SD_FRAMED
+    g_ring_in += xStreamBufferSend(g_ring, head, sizeof(head), 0);
+#endif
+    g_ring_in += xStreamBufferSend(g_ring, data, len, 0);
+    ok = true;
     const uint32_t used = static_cast<uint32_t>(xStreamBufferBytesAvailable(g_ring));
     portENTER_CRITICAL(&g_status_mux);
     if (used > g_status.buffer_high) g_status.buffer_high = used;
     portEXIT_CRITICAL(&g_status_mux);
   }
   xSemaphoreGive(g_append_lock);
+  return ok;
 }
 
 void inject_write_faults(uint32_t n) { g_fault_writes.store(n < FAULT_MAX ? n : FAULT_MAX); }
@@ -840,7 +951,7 @@ int64_t send(const char *name, uint32_t offset, Stream &io, void (*feed)()) {
   if (reason != nullptr) {
     io.printf("# sd get abort name=%s reason=%s at=%lu\n", name, reason,
               static_cast<unsigned long>(pos));
-    return -1;
+    return SEND_ABORTED;
   }
   io.printf("# sd get done name=%s bytes=%lu\n", name, static_cast<unsigned long>(pos - offset));
   return static_cast<int64_t>(pos) - offset;
@@ -879,7 +990,7 @@ void record_event(EventKind kind, int16_t err, uint32_t dur_ms, uint32_t sector,
 void print_events(Print &out, bool clear) {
   Preferences p;
   if (!p.begin(EVENT_NS, !clear)) {  // まだ一度も書いていなければ読み取りでは開けない
-    out.printf("# sdevents count=0\n");
+    out.printf("# sdevents count=0 total=0\n");
     return;
   }
   const bool valid = p.getUChar(EVENT_KEY_VER, 0) == EVENT_VERSION;

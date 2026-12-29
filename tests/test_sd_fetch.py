@@ -13,6 +13,8 @@ from types import ModuleType
 
 import pytest
 
+from csikit import io, meta, packed
+
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "sd_fetch.py"
 CHUNK = 4096
 
@@ -97,6 +99,10 @@ class FakeReceiver:
         elif cmd == "R":
             self._send_chunk()
         return len(data)
+
+    def reset_input_buffer(self) -> None:
+        """溜まった受信を捨てる."""
+        self.buf.clear()
 
     def readline(self) -> bytes:
         """改行までを返す."""
@@ -377,6 +383,57 @@ def test_read_events_times_out_when_lines_missing() -> None:
         sf.read_events(port, clock=lambda: float(next(ticks)))
 
 
+class LossyListReceiver(FakeReceiver):
+    """一覧の行が、決めた回数だけ転送で壊れる受信機."""
+
+    broken = 1  # 壊れる一覧の回数
+
+    def write(self, data: bytes) -> int:
+        """最初の数回は、S0002 の行の頭の文字を落とす."""
+        n = super().write(data)
+        if data == b"SDLS\n" and self.broken > 0:
+            self.broken -= 1
+            self.buf = self.buf.replace(b"# sd file name=S0002", b" sd file name=S0002")
+        return n
+
+
+def test_list_files_rereads_when_a_line_is_lost() -> None:
+    """1 行が壊れて漏れても、もう一度読んで全部を返す（2026-12-29 の実機の件）."""
+    port = LossyListReceiver({"S0001.csv": b"a", "S0002.csv": b"bb"})
+    assert [f.name for f in sf.list_files(port)] == ["S0001.csv", "S0002.csv"]
+    assert port.commands == ["SDLS"] * 3
+
+
+def test_list_files_gives_up_when_never_stable() -> None:
+    """何度読んでも揃わなければ、漏れたままの一覧を返さずに止める."""
+
+    class Growing(FakeReceiver):
+        def write(self, data: bytes) -> int:
+            self.files[f"S{len(self.files) + 1:04d}.csv"] = b"x"
+            return super().write(data)
+
+    with pytest.raises(sf.FetchError, match="揃いません"):
+        sf.list_files(Growing({}))
+
+
+class FullBufferReceiver(FakeReceiver):
+    """受信が満杯だと、後から来た応答を捨てるポート（OS の受信バッファの代わり）."""
+
+    def write(self, data: bytes) -> int:
+        """溜まりが残っていれば、応答を積まない."""
+        if self.buf:
+            return len(data)
+        return super().write(data)
+
+
+def test_read_events_after_backlog() -> None:
+    """読まない間に受信が満杯になっていても、出来事を読める（2026-12-29 の実機の件）."""
+    port = FullBufferReceiver({}, events=EVENTS[:1])
+    port.buf += b"CSI,9*0\n" * 500
+    ticks = iter(range(100_000))
+    assert len(sf.read_events(port, clock=lambda: float(next(ticks)))) == 2
+
+
 def test_remove_file_freed_matches() -> None:
     """消した分だけ空きが増えれば警告しない."""
     port = FakeReceiver({"S0003.csv": b"x" * (5 * 2**20)})
@@ -437,3 +494,91 @@ def test_open_port_missing_port(tmp_path: Path) -> None:
     """ポートが無ければ FetchError."""
     with pytest.raises(sf.FetchError):
         sf.open_port(str(tmp_path / "nope"), 921600)
+
+
+SID = "7f3a91c2"
+
+
+def csb(node: int, rows: int = 50) -> bytes:
+    """詰めた形式のファイルを作る（ファームの出力との一致は test_record_core が確かめる）."""
+    def text(s: str) -> bytes:
+        body = packed._TEXT_HEAD.pack(packed.REC_TEXT, len(s)) + s.encode()
+        return body + packed.crc16(body).to_bytes(2, "little")
+
+    def row(i: int) -> bytes:
+        body = packed._ROW.pack(packed.REC_ROW, 2, -40, -96, packed.FLAG_SEQ_KNOWN, i * 10_000,
+                                9, i, bytes(128), 0)[:-packed.CRC_LEN]
+        return body + packed.crc16(body).to_bytes(2, "little")
+
+    def block(number: int, payload: bytes, n: int) -> bytes:
+        head = packed._HEADER.pack(packed.MAGIC, packed.VERSION, node, len(payload), int(SID, 16),
+                                   9, number, 11, 0, 1, 0, 0, 0, 0, 0, n, 0)[:-packed.CRC_LEN]
+        return head + packed.crc16(head).to_bytes(2, "little") + payload
+
+    header = b"".join(text(s) for s in (
+        "# capture start=2027-01-15T14:00:00.250+09:00", "# CSI receiver format=3",
+        f"# mac=0200000000{node:02d} channel=11 tx_mac=020000000002 fw=0115-abcdef0",
+        f"# group gid=9c41 node={node} nodes=2 step=1", "# tx id=2 mac=020000000002 name=N2",
+        f"# mesh session sid={SID} gid=9c41 node={node} mac=0200000000{node:02d} boot=9"))
+    half = rows // 2
+    return (block(0, header, 0) + block(1, b"".join(row(i) for i in range(half)), half)
+            + block(2, b"".join(row(i) for i in range(half, rows)), rows - half))
+
+
+class FakeNode(FakeReceiver):
+    """WHO に機番号を答える csi-node."""
+
+    def write(self, data: bytes) -> int:
+        """WHO だけを足す."""
+        if data == b"WHO\n":
+            self.buf += b"# who role=node mac=020000000001 paired=1 gid=9c41 node=1 nodes=2\n"
+        return super().write(data)
+
+
+def fetch_args(tmp_path: Path, *rest: str) -> argparse.Namespace:
+    """get_files に渡す引数."""
+    return argparse.Namespace(out_dir=tmp_path / "raw", meta_dir=tmp_path / "meta", label="sd",
+                              experiment="TODO", meta_base=None, no_meta=False, no_compress=True,
+                              level=3, start=None, names=list(rest), all=not rest, delete=True)
+
+
+def test_packed_session_becomes_csv(tmp_path: Path) -> None:
+    """.csb は CSV に戻し、名前に sid と機番号を入れ、メタデータに両方の機を書く."""
+    port = FakeNode({"S0001.csb": csb(1)})
+    args = fetch_args(tmp_path)
+    assert sf.get_files(port, args, datetime(2027, 1, 16)) == 0
+    path = next((tmp_path / "raw").iterdir())
+    start = datetime.fromisoformat("2027-01-15T14:00:00.250+09:00").astimezone()
+    assert path.name == f"{start:%Y%m%d-%H%M%S}-sd-{SID}-N01-S0001.csv"
+    assert len(io.load_rx_csv(path).seq) == 50 and port.files == {}
+    draft = meta.load_meta(tmp_path / "meta" / f"{path.stem}.toml")
+    assert [(d["role"], d["name"], d["firmware"]) for d in draft["devices"]] == [
+        ("tx", "N2", "csi-node"), ("rx", "N1", "csi-node")]
+    assert draft["time"]["start"].split("+")[0].endswith(".250")
+    assert meta.validate_meta(draft) == []
+    port.files["S0001.csb"] = csb(1)  # もう取り込んである
+    assert sf.get_files(port, args, datetime(2027, 1, 16)) == 0
+    assert len(list((tmp_path / "raw").iterdir())) == 1
+
+
+def test_damaged_session_stays_on_sd(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """途中が壊れた .csb は、読めた分を取り込み、--delete でも SD から消さない."""
+    body = csb(1)
+    second = body.index(packed.MAGIC, 1)
+    port = FakeNode({"S0001.csb": body[:second] + b"????" + body[second + 4:]})
+    assert sf.get_files(port, fetch_args(tmp_path, "S0001.csb"), datetime(2027, 1, 16)) == 0
+    assert "S0001.csb" in port.files and "SD からは消しません" in capsys.readouterr().err
+    assert len(io.load_rx_csv(next((tmp_path / "raw").iterdir())).seq) == 25
+
+
+def test_import_dir_keeps_same_number_of_other_nodes(tmp_path: Path) -> None:
+    """2 台のカードの同じ番号（S0001）を取り違えず、同じカードの 2 回目は飛ばす."""
+    args = fetch_args(tmp_path)
+    for node in (1, 3, 3):
+        card = tmp_path / f"card{node}"
+        card.mkdir(exist_ok=True)
+        (card / "S0001.csb").write_bytes(csb(node))
+        args.dir = card
+        assert sf.import_dir(args, datetime(2027, 1, 16)) == 0
+    names = sorted(p.name.split("-")[4] for p in (tmp_path / "raw").iterdir())
+    assert names == ["N01", "N03"]

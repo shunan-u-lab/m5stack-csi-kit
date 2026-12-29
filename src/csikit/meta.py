@@ -38,6 +38,9 @@ UNKNOWN = "unknown"  # 分からないと書いた値（未記入とは区別す
 PLACEHOLDERS = (TODO, UNKNOWN)
 ROLES = ("tx", "rx")
 FIRMWARE_BY_ROLE = {"tx": "csi-tx", "rx": "csi-rx"}
+NODE_FIRMWARE = "csi-node"  # グループの機（送受を兼ねる）
+NODE_NAME_PATTERN = re.compile(r"N\d+")  # グループの機番号の名前（見出しの # tx id=… name=N2）
+NODE_SELF_PATTERN = re.compile(r"^# (?:group|mesh session) .*?\bnode=(\d+)")
 MAC_PATTERN = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
 CHANNEL_RANGE = (1, 14)  # 2.4 GHz 帯のチャンネル番号
 ACTIVITY_MARKS = ("static", "walk", "empty")  # 区間を区切る印（live_csi の MARK_KEYS と対応）
@@ -358,6 +361,8 @@ class CaptureInfo:
         summary: ``# summary`` 行の key=value。
         marks: 印の (ラベル, 先頭パケットからの時刻 [sec]) の一覧（記録順）。
         rx_fw / tx_fw: 受信機・送信機のファームの版（記録にない場合は ``"unknown"``）。
+        node: グループの記録なら、受けた機の名前（N1 など。違えば None）。
+        senders: 同じく、行のある送信機の MAC → 名前（N2 など）。
     """
 
     start: str
@@ -371,6 +376,8 @@ class CaptureInfo:
     marks: list[tuple[str, float]] = field(default_factory=list)
     rx_fw: str = UNKNOWN
     tx_fw: str = UNKNOWN
+    node: str | None = None
+    senders: dict[str, str] = field(default_factory=dict)
 
 
 def tx_fw_line(fw: str) -> str | None:
@@ -476,6 +483,8 @@ def read_capture_info(csv_path: str | Path) -> CaptureInfo:
     summary: dict[str, str] = {}
     raw_marks: list[tuple[str, int]] = []  # (ラベル, 全部の行の先頭からの経過 [µs]。-1 = 時刻なし)
     primary: str | None = None
+    node: str | None = None
+    names: dict[str, str] = {}
     overall = _PacketStats()
     by_tx: dict[str | None, _PacketStats] = {}
     with io.open_rx_text(csv_path) as f:
@@ -494,9 +503,14 @@ def read_capture_info(csv_path: str | Path) -> CaptureInfo:
                 continue
             if (m := io.PRIMARY_TX_PATTERN.match(line)) and primary is None:
                 primary = io.colon_mac(m.group(1) or m.group(2))
+            if (tx := io.parse_tx_header(line)) and NODE_NAME_PATTERN.fullmatch(tx[1] or ""):
+                names[tx[0]] = str(tx[1])
+            if (m := NODE_SELF_PATTERN.match(line)) and m.group(1) != "0":
+                node = f"N{m.group(1)}"
             if m := CAPTURE_START_PATTERN.match(line):
                 naive_or_aware = datetime.fromisoformat(m.group(1))
-                start = naive_or_aware.astimezone().isoformat(timespec="seconds")
+                start = naive_or_aware.astimezone().isoformat(
+                    timespec="milliseconds" if naive_or_aware.microsecond else "seconds")
             elif line.startswith(TX_FW_PREFIX):
                 value = line[len(TX_FW_PREFIX):].strip()
                 tx_fw = value if FW_TEXT_PATTERN.fullmatch(value) else UNKNOWN
@@ -534,6 +548,7 @@ def read_capture_info(csv_path: str | Path) -> CaptureInfo:
         duration_sec=round(stats.elapsed_us / 1e6, TIME_DECIMALS),
         rssi_mean_dbm=round(stats.rssi_sum_dbm / stats.n_packets, RSSI_DECIMALS),
         summary=summary, marks=marks, rx_fw=rx_fw, tx_fw=tx_fw,
+        node=node, senders={mac: names[mac] for mac in present if mac in names},
     )
 
 
@@ -553,6 +568,25 @@ def _segments_from_marks(info: CaptureInfo, label: str) -> list[dict[str, Any]]:
             segments.append({"start_sec": t, "end_sec": nxt[0], "activity": activity,
                              "where": TODO})
     return segments
+
+
+def _node_devices(info: CaptureInfo, base: Meta) -> list[dict[str, Any]]:
+    """グループの記録の機器の一覧（受けた機と、行のある送信機すべて）を作る.
+
+    前回のメタデータに同じ役割・同じ MAC の機器があれば、その項目（基板の種類など）を引き継ぐ。
+    """
+    known = {(d.get("role"), d.get("mac")): d for d in base.get("devices", [])}
+    found = [("tx", mac, name) for mac, name in
+             sorted(info.senders.items(), key=lambda kv: int(kv[1][1:]))]
+    devices = []
+    for role, mac, name in [*found, ("rx", info.rx_mac, info.node)]:
+        dev = known.get((role, mac)) or {"role": role, "name": name, "board": TODO, "mac": mac,
+                                         "firmware": NODE_FIRMWARE, "firmware_rev": UNKNOWN}
+        dev["name"] = name
+        if role == "rx" and info.rx_fw != UNKNOWN:
+            dev["firmware_rev"] = info.rx_fw
+        devices.append(dev)
+    return devices
 
 
 def _parse_number(text: str | None) -> int | float | str:
@@ -596,6 +630,9 @@ def draft_from_capture(csv_path: str | Path, experiment: str = TODO,
     devices = base.get("devices") or [
         {"role": role, "name": TODO, "board": TODO, "mac": TODO,
          "firmware": FIRMWARE_BY_ROLE[role], "firmware_rev": UNKNOWN} for role in ROLES]
+    if info.node is not None and info.rx_mac is not None and info.senders:
+        devices = _node_devices(info, base)
+        macs, fws = {}, {}
     for dev in devices:
         mac = macs.get(str(dev.get("role")))
         if mac is not None:

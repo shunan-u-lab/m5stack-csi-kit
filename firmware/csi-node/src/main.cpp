@@ -1,10 +1,13 @@
-// CSI の送受を兼ねる機（csi-node・docs/decisions/0010 の段階 1）。
+// CSI の送受を兼ねる機（csi-node・docs/decisions/0010 の段階 2 まで）。
 //
 // 全機が同じファームで、100 Hz の CSI 用の電波を出しながら、グループの他の機の電波を受けて CSI をシリアルに
 // 1 行ずつ出す。ルーター・親機は使わない（ESP-NOW のブロードキャスト・固定チャンネル・固定レート）。
 //
 // - グループ: 番号・機番号・MAC の一覧・鍵を NVS に置く（GROUPSET。firmware/shared/CsiGroup）。
 //   未登録・NVS の異常では電波を出さず、無線の命令も受け付けない
+// - 記録（SD。node_rec.h）の開始・停止・印は、どの 1 台で操作しても全機に効く。記録の状態（番号 epoch・
+//   セッション番号 sid・記録中か）を 1 秒ごとの合図に載せ、各機は新しい方を採る。聞き逃しても次の合図で追いつく
+// - 日時（node_time.h）は 1 台が知れば、合図で全機に伝わる
 // - CSI の行の形は受信機（firmware/csi-rx）の format=3 と同じ。<tx> で送った機を見分ける
 // - CSI コールバックは Wi-Fi タスクで走るので、キューに積んで別のタスクで書き出す。あふれたら数える（dropped）
 // - 保存の省き方（STEP）: 送る側は 100 Hz のまま、受ける側が連番で決めて 1・1/2・1/4・1/8 を残す。
@@ -15,16 +18,21 @@
 //
 // シリアルの命令（921600 bps。応答は # 行）:
 //   WHO                役割・MAC・グループ・機番号・起動回数・版
+//   HEAD               起動時の見出しをもう一度出す（再起動させずに始めた記録に、機の一覧を残すため）
 //   MSTAT              他の機が見えているか（機ごとに # mstat の行、最後に # ack cmd=MSTAT）
 //   CH <1-13>          全機のチャンネルを変える（全機が揃えば NVS に残る）
 //   ROLE TX|RX|BOTH    CSI 用の電波を出すか・CSI を出力するか（NVS に残る）
 //   STEP AUTO|1|2|4|8  保存を省く段（再起動で AUTO）
 //   TXP <2-20>         この機の送信出力の上限 [dBm]（再起動で既定に戻る）
 //   GROUPSET … / GROUPCLEAR   グループの登録・削除（再起動する）
+//   MSTART / MSTOP     全機の SD の記録を始める / 止める（ボタン A / B と同じ）
+//   MMARK [ラベル]     全機の記録に印を付ける（ボタン C と同じ） / MCANCEL <印の番号>  印の取り消しを足す
+//   TIME <日時> <UTC からの差 秒> / WIFISET … / WIFICLEAR   日時・NTP の Wi-Fi（node_time.h）
+//   SDLS・SDGET・SDRM・SDINFO・SDROTATE・SDEVENTS・SDFMT PACK|CSV   この機の SD（node_rec.h）
 //   REBOOT / WDTTEST   再起動 / ウォッチドッグの試験
-//   試験用のビルドだけ（CSI_NODE_TEST=1）: RATE <Hz>・REPLAY・FORGE
+//   試験用のビルドだけ（CSI_NODE_TEST=1）: RATE <Hz>・REPLAY・FORGE・MUTE <秒>・REPLAYSTOP <秒>・SDFAULT <回数>
 //
-// 段階 1 にまだ無いもの: SD への記録・日時・開始/停止/印の共有（段階 2）、送る順番・時計合わせ（段階 3）。
+// まだ無いもの: 送る順番・時計合わせ・帳簿の照合（段階 3）。
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -39,6 +47,12 @@
 #include <CsiButtons.h>
 #include <CsiGroup.h>
 #include <CsiLcd.h>
+#include <CsiPower.h>
+#include <CsiRecordCore.h>
+
+#include "node_log.h"
+#include "node_rec.h"
+#include "node_time.h"
 
 #ifndef CSI_FW_VERSION
 #define CSI_FW_VERSION "unknown"
@@ -64,6 +78,7 @@ constexpr size_t SERIAL_TX_BUFFER = 8192;      // [byte]
 constexpr size_t SERIAL_RX_BUFFER = 1024;      // [byte]（GROUPSET の 1 行が入る長さ）
 constexpr size_t COMMAND_MAX_LEN = 400;        // 命令 1 行の最大 [byte]（GROUPSET は 16 台で約 330）
 constexpr uint32_t USB_ROWS_MAX = 250;         // USB で取りこぼさない行数 [行/秒]（段階 0 の実測）
+constexpr uint32_t SD_ROWS_MAX = 400;          // SD で取りこぼさない行数 [行/秒]（段階 0 の実測 491 に余裕を取った値）
 constexpr uint32_t LOOP_DELAY_MS = 10;
 constexpr uint32_t REPORT_INTERVAL_MS = 1000;
 constexpr uint32_t HELLO_INTERVAL_MS = 1000;   // 署名つきの合図の間隔 [ms]
@@ -85,6 +100,18 @@ constexpr uint32_t CH_REPEAT_MS = 5;          // その間隔 [ms]
 constexpr uint32_t CH_VERIFY_MS = 4000;       // 切り替えた後、全機の合図を待つ時間 [ms]
 constexpr uint32_t CH_PREP_VALID_MS = 5000;   // 予告の有効期間 [ms]
 constexpr uint32_t CH_FOLLOW_MS = 2000;       // 予告の後、送り主がこれだけ黙ったら移ったとみなす [ms]
+
+// 記録の共有
+constexpr uint32_t START_DELAY_MS = 1000;     // 開始を予告してから始めるまで [ms]（全機がファイルを開き終える時間）
+constexpr uint32_t STATE_BURST = 5;           // 状態が変わったとき、合図を続けて送る回数
+constexpr uint32_t CLOSE_WAIT_MS = 3000;      // 停止の後、伝票と受領を書くためにファイルを閉じずに待つ時間 [ms]
+constexpr uint32_t RECEIPT_WAIT_MS = 2500;    // 開始・停止から、各機の受領をまとめるまで [ms]（CLOSE_WAIT_MS より短く）
+constexpr uint32_t JOIN_WAIT_MS = 3500;       // 起動の後、記録を再開する前に仲間の合図を待つ上限 [ms]
+constexpr uint32_t WINDOW_IDLE_MS = 2000;     // 途絶えた機の受信の一覧を書き出すまで [ms]
+constexpr uint32_t MARK_ATTEMPTS = 5;         // 印を送る回数の上限
+constexpr uint32_t MARK_RETRY_MS = 150;       // その間隔 [ms]
+constexpr size_t MARK_LABEL_LEN = 24;         // 印のラベルの上限 [byte]
+constexpr const char *MARK_DEFAULT_LABEL = "button";
 
 constexpr float TX_POWER_MIN_DBM = 2.0f;
 constexpr float TX_POWER_MAX_DBM = 20.0f;
@@ -112,14 +139,42 @@ struct __attribute__((packed)) DataPacket {
 };
 
 constexpr uint32_t CTRL_MAGIC = 0x47495343;  // "CSIG"
-constexpr uint16_t CTRL_VERSION = 3;         // 1 対 1 の制御（版 2）とは形が違う
+constexpr uint16_t CTRL_VERSION = 4;         // 版 3（段階 1）・1 対 1 の版 2 とは形が違い、互いに無視する
 enum CtrlCmd : uint8_t {
   CTRL_HELLO = 1,      // 合図（arg = 今のチャンネル）
   CTRL_CH_PREP = 2,    // 予告: このチャンネルに移れるか（arg = チャンネル、ref = 予告の番号）
   CTRL_CH_ACK = 3,     // 了解（arg = 予告した機番号、ref = 予告の番号）
   CTRL_CH_COMMIT = 4,  // 実行（ref = 予告の番号）
   CTRL_CH_ABORT = 5,   // 取りやめ（ref = 予告の番号）
+  CTRL_MARK = 6,       // 印（body = MarkBody。初めて受けた機は 1 回だけ中継する）
+  CTRL_MARK_ACK = 7,   // 印の受領（arg = 印を付けた機番号、body = MarkBody）
 };
+constexpr size_t BODY_LEN = 40;  // [byte]
+// 印以外の制御パケットが載せる、送り元の記録の状態と日時
+struct __attribute__((packed)) StateBody {
+  uint32_t epoch;
+  uint32_t sid;
+  uint8_t rec;
+  uint8_t by;
+  uint16_t start_in_ms;  // 記録を始めるまでの残り [ms]（0 = もう始まっている）
+  uint8_t sd;            // node_rec::Sd
+  uint8_t time_src;      // 0 = 日時を知らない、1 = 他の機から聞いた、2 = 自分で知った（TIME・NTP）
+  int16_t tz_min;
+  int64_t unix_ms;
+  uint8_t reserved[16];  // 段階 3 の帳簿（0 を入れる）
+};
+static_assert(sizeof(StateBody) == BODY_LEN, "StateBody");
+enum MarkKind : uint8_t { MARK_NOTE = 1, MARK_CANCEL = 2 };
+struct __attribute__((packed)) MarkBody {
+  uint32_t sid;
+  uint32_t boot;    // 印を付けた機の起動回数
+  uint32_t n;       // その機の、起動してから何個目か（1〜）
+  uint8_t node;     // 印を付けた機番号
+  uint8_t kind;     // MarkKind
+  uint16_t age_ms;  // ボタンを押してから、このパケットを送るまで [ms]
+  char label[MARK_LABEL_LEN];  // 取り消しなら、取り消す印の番号
+};
+static_assert(sizeof(MarkBody) == BODY_LEN, "MarkBody");
 struct __attribute__((packed)) CtrlPacket {
   uint32_t magic;
   uint16_t version;
@@ -130,6 +185,7 @@ struct __attribute__((packed)) CtrlPacket {
   uint32_t ref;
   uint32_t boot;  // 送り元の起動回数
   uint32_t ctr;   // 送り元の通し番号（1〜。送り直しでも進める）
+  uint8_t body[BODY_LEN];
   uint8_t tag[csi_auth::TAG_LEN];
 };
 constexpr size_t CTRL_SIGNED_LEN = offsetof(CtrlPacket, tag);
@@ -154,6 +210,13 @@ static uint8_t g_mac[csi_group::MAC_LEN] = {};
 static uint8_t g_channel = HOME_CHANNEL;    // loop だけが書く
 static int8_t g_tx_qdbm = 0;                // 今の出力の上限 [0.25 dBm]
 static volatile int8_t g_temp_c = 0;        // チップの温度 [℃]（loop が 1 秒ごとに読む）
+
+static volatile bool g_radio_off = false;   // NTP のために無線を止めている間は送らない
+#if CSI_NODE_TEST
+static volatile bool g_muted = false;       // 試験用: 電波の届かない所へ移ったふりをする（送らない・聞かない）
+#else
+constexpr bool g_muted = false;
+#endif
 
 static inline uint16_t node_bit(uint8_t node) { return static_cast<uint16_t>(1u << (node - 1)); }
 
@@ -198,8 +261,21 @@ static volatile uint32_t g_ctrl_bad = 0;       // 署名・版・グループの
 static volatile uint32_t g_ctrl_replay = 0;    // 流し直しとして捨てた数
 static volatile uint32_t g_ctrl_unknown = 0;   // 一覧に無い機からの制御パケット
 
-static volatile uint8_t g_step = 1;  // 保存を省く段
+static volatile uint8_t g_step = 1;     // USB に出す行を省く段
 static bool g_step_auto = true;
+static volatile uint8_t g_sd_step = 1;  // SD に残す行を省く段
+static volatile uint32_t g_sd_skipped = 0;  // SD の段の決まりで省いた数
+
+// 受信の一覧（Wi-Fi タスクが足し、loop が書き出す）
+struct WindowEvent {
+  uint8_t node;
+  csi_rec::RxWindow w;
+};
+static csi_rec::RxWindow g_windows[MAX_NODES];     // g_seq_mux で守る
+static volatile uint32_t g_window_ms[MAX_NODES] = {};
+constexpr UBaseType_t WINDOW_QUEUE_DEPTH = 32;
+static QueueHandle_t g_window_queue = nullptr;
+static volatile uint32_t g_window_lost = 0;        // 書き出しが追いつかず捨てた一覧の数
 
 // 制御パケット（受信コールバック → loop）
 struct CtrlEvent {
@@ -207,6 +283,8 @@ struct CtrlEvent {
   uint8_t cmd;
   uint16_t arg;
   uint32_t ref;
+  uint32_t rx_ms;  // 受けた時刻 [ms]
+  uint8_t body[BODY_LEN];
 };
 constexpr UBaseType_t CTRL_QUEUE_DEPTH = 32;
 static QueueHandle_t g_ctrl_queue = nullptr;
@@ -219,18 +297,22 @@ static volatile uint16_t g_here_mask = 0;     // 今のチャンネルで合図�
 
 // ---- 出力（1 行 1 回の書き込み。書き出しタスクの行と混ざらないように） --------------------
 
-constexpr size_t LOG_LINE_MAX = 640;  // [byte]
+volatile bool g_serial_paused = false;
 
-static void note_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void note_printf(const char *fmt, ...) {
+void note_printf(const char *fmt, ...) {
   char buf[LOG_LINE_MAX];
   va_list ap;
   va_start(ap, fmt);
   const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
   if (n <= 0) return;
-  Serial.write(reinterpret_cast<const uint8_t *>(buf),
-               static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) : sizeof(buf) - 1);
+  size_t len = static_cast<size_t>(n);
+  if (len >= sizeof(buf)) {  // 長すぎる行は切る（改行は残す）
+    len = sizeof(buf) - 1;
+    buf[len - 1] = '\n';
+  }
+  if (!g_serial_paused) Serial.write(reinterpret_cast<const uint8_t *>(buf), len);
+  node_rec::text(buf, len);
 }
 
 // 初期化の失敗: 黙って進まず、理由を出し続けて止まる
@@ -265,29 +347,56 @@ constexpr uint32_t SEQ_WAIT_RETRIES = 3;   // 見つからないとき待ち直�
 struct SeqEntry {
   uint32_t rx_us;
   uint32_t seq;
+  uint32_t boot;  // 送った機の起動回数
   uint8_t node;
   bool ctrl;  // 制御パケット（連番は無い）
 };
 static SeqEntry g_seq_ring[SEQ_RING_SIZE];
 static uint32_t g_seq_count = 0;
+static uint32_t g_last_rx_us = 0;  // 最後に受けた電波の受信時刻 [us] と、そのときの millis（印の時刻を直すため）
+static uint32_t g_last_rx_ms = 0;
 static portMUX_TYPE g_seq_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static void remember_seq(uint32_t rx_us, uint32_t seq, uint8_t node, bool ctrl) {
+static void remember_seq(uint32_t rx_us, uint32_t seq, uint32_t boot, uint8_t node, bool ctrl) {
+  const uint32_t now = millis();
   portENTER_CRITICAL(&g_seq_mux);
-  g_seq_ring[g_seq_count % SEQ_RING_SIZE] = {rx_us, seq, node, ctrl};
+  g_seq_ring[g_seq_count % SEQ_RING_SIZE] = {rx_us, seq, boot, node, ctrl};
   g_seq_count++;
+  g_last_rx_us = rx_us;
+  g_last_rx_ms = now;
   portEXIT_CRITICAL(&g_seq_mux);
 }
 
-static bool find_seq(uint32_t rx_us, uint8_t node, uint32_t *seq, bool *ctrl) {
+// millis の時刻 at_ms を、CSI の行と同じ受信時刻 [us] に直す（まだ何も受けていなければ false）
+static bool rx_us_at(uint32_t at_ms, uint32_t *rx_us) {
+  portENTER_CRITICAL(&g_seq_mux);
+  const uint32_t us = g_last_rx_us;
+  const uint32_t ms = g_last_rx_ms;
+  const bool have = g_seq_count > 0;
+  portEXIT_CRITICAL(&g_seq_mux);
+  *rx_us = us + static_cast<uint32_t>(static_cast<int32_t>(at_ms - ms) * 1000);
+  return have;
+}
+
+// 受信の一覧に足す（Wi-Fi タスク）。区切りをまたいだ分は loop に渡す
+static void add_window(uint8_t node, uint32_t boot, uint32_t seq) {
+  WindowEvent ev;
+  ev.node = node;
+  portENTER_CRITICAL(&g_seq_mux);
+  const bool full = csi_rec::window_add(g_windows[node - 1], boot, seq, &ev.w);
+  portEXIT_CRITICAL(&g_seq_mux);
+  g_window_ms[node - 1] = millis();
+  if (full && xQueueSend(g_window_queue, &ev, 0) != pdTRUE) g_window_lost++;
+}
+
+static bool find_seq(uint32_t rx_us, uint8_t node, SeqEntry *out) {
   bool found = false;
   portENTER_CRITICAL(&g_seq_mux);
   const uint32_t n = g_seq_count < SEQ_RING_SIZE ? g_seq_count : SEQ_RING_SIZE;
   for (uint32_t i = 0; i < n; i++) {
     const SeqEntry &e = g_seq_ring[(g_seq_count - 1 - i) % SEQ_RING_SIZE];
     if (e.rx_us == rx_us && e.node == node) {
-      *seq = e.seq;
-      *ctrl = e.ctrl;
+      *out = e;
       found = true;
       break;
     }
@@ -316,7 +425,7 @@ static void count_frame(Peer &peer, const DataPacket &d) {
 }
 
 static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t type) {
-  if (buf == nullptr || type != WIFI_PKT_MGMT || !g_group.ok) return;
+  if (buf == nullptr || type != WIFI_PKT_MGMT || !g_group.ok || g_muted) return;
   const auto *pkt = static_cast<const wifi_promiscuous_pkt_t *>(buf);
   const uint8_t *f = pkt->payload;
   const size_t len = pkt->rx_ctrl.sig_len;
@@ -326,7 +435,7 @@ static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t type) {
   uint32_t magic = 0;
   if (len >= FRAME_BODY + sizeof(magic)) memcpy(&magic, f + FRAME_BODY, sizeof(magic));
   if (magic == CTRL_MAGIC) {  // 中身は on_espnow_recv が読む。ここでは CSI を行にしない印だけを残す
-    remember_seq(pkt->rx_ctrl.timestamp, 0, node, true);
+    remember_seq(pkt->rx_ctrl.timestamp, 0, 0, node, true);
     return;
   }
   DataPacket d;
@@ -345,8 +454,9 @@ static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t type) {
   if (pkt->rx_ctrl.channel == g_channel) {  // 切り替えの直後に届く前のチャンネルの分は数えない
     g_frames++;
     count_frame(g_peers[node - 1], d);
+    if ((g_group.role & csi_group::ROLE_RX) != 0) add_window(node, d.boot, d.seq);
   }
-  remember_seq(pkt->rx_ctrl.timestamp, d.seq, node, false);
+  remember_seq(pkt->rx_ctrl.timestamp, d.seq, d.boot, node, false);
 }
 
 // 制御パケット: 一覧 → 版・グループ → 署名 → 流し直し の順に確かめ、通ったものだけを loop に渡す
@@ -354,7 +464,7 @@ static void on_espnow_recv(const uint8_t *mac, const uint8_t *data, int len) {
   if (mac == nullptr || data == nullptr || len < static_cast<int>(sizeof(uint32_t))) return;
   uint32_t magic = 0;
   memcpy(&magic, data, sizeof(magic));
-  if (magic != CTRL_MAGIC || !g_group.ok) return;
+  if (magic != CTRL_MAGIC || !g_group.ok || g_muted) return;
   const uint8_t node = csi_group::node_of(g_group.cfg, mac);
   if (node == 0 || node == g_group.cfg.node) {
     g_ctrl_unknown++;
@@ -383,15 +493,13 @@ static void on_espnow_recv(const uint8_t *mac, const uint8_t *data, int len) {
   Peer &peer = g_peers[node - 1];
   peer.hello_ms = millis();
   peer.hello = true;
-  if (c.cmd == CTRL_HELLO) {
-    if (c.arg == g_channel) g_here_mask |= node_bit(node);
-    return;
-  }
+  if (c.cmd == CTRL_HELLO && c.arg == g_channel) g_here_mask |= node_bit(node);
   if (c.cmd == CTRL_CH_ACK) {
     if (g_ack_ref != 0 && c.arg == g_group.cfg.node && c.ref == g_ack_ref) g_ack_mask |= node_bit(node);
     return;
   }
-  const CtrlEvent ev = {node, c.cmd, c.arg, c.ref};
+  CtrlEvent ev = {node, c.cmd, c.arg, c.ref, millis(), {}};
+  memcpy(ev.body, c.body, sizeof(ev.body));
   xQueueSend(g_ctrl_queue, &ev, 0);  // あふれたら捨てる（送る側が繰り返す）
 }
 
@@ -417,7 +525,7 @@ static QueueHandle_t g_queue = nullptr;
 
 static void on_csi(void *ctx, wifi_csi_info_t *info) {
   (void)ctx;
-  if (info == nullptr || info->buf == nullptr) return;
+  if (info == nullptr || info->buf == nullptr || g_muted) return;
   const uint8_t node = g_group.ok ? csi_group::node_of(g_group.cfg, info->mac) : 0;
   if (node == 0) {
     g_other++;
@@ -466,48 +574,79 @@ constexpr uint16_t FORMAT_VERSION = 3;
 constexpr uint32_t WRITER_STACK = 4096;  // [byte]
 constexpr UBaseType_t WRITER_PRIORITY = 1;
 
+// CSI の 1 行を文字にする。長さを返す
+static size_t format_row(char *line, size_t size, const CsiRecord &rec, bool matched, uint32_t seq) {
+  static const char HEX_DIGITS[] = "0123456789abcdef";
+  const uint8_t *m = g_group.cfg.macs[rec.node - 1];
+  int pos = snprintf(line, size,
+                     "CSI,%lu,%02x%02x%02x%02x%02x%02x,%lld,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,htltf,%u,",
+                     (unsigned long)rec.rx_us, m[0], m[1], m[2], m[3], m[4], m[5],
+                     matched ? static_cast<long long>(seq) : -1LL, rec.rssi_dbm, rec.noise_floor_dbm,
+                     rec.channel, rec.secondary, rec.sig_mode, rec.mcs, rec.cwb, rec.stbc, rec.sgi,
+                     rec.first_word_invalid, LTF_BYTES);
+  for (uint16_t i = 0; i < LTF_BYTES; i++) {
+    const uint8_t b = static_cast<uint8_t>(rec.buf[i]);
+    line[pos++] = HEX_DIGITS[b >> 4];
+    line[pos++] = HEX_DIGITS[b & 0x0F];
+  }
+  const uint32_t crc = crc32_ieee(reinterpret_cast<const uint8_t *>(line), pos);
+  pos += snprintf(line + pos, size - pos, "*%08lx\n", (unsigned long)crc);
+  return static_cast<size_t>(pos);
+}
+
+static void pack_row(const CsiRecord &rec, bool matched, const SeqEntry &e) {
+  static_assert(csi_rec::ROW_CSI_BYTES == LTF_BYTES, "ROW_CSI_BYTES");
+  csi_rec::Row row = {};
+  row.tx = rec.node;
+  row.rssi_dbm = rec.rssi_dbm;
+  row.noise_floor_dbm = rec.noise_floor_dbm;
+  row.flags = (rec.first_word_invalid ? csi_rec::FLAG_FIRST_WORD_INVALID : 0) |
+              (matched ? csi_rec::FLAG_SEQ_KNOWN : 0);
+  row.rx_us = rec.rx_us;
+  row.tx_boot = matched ? e.boot : 0;
+  row.seq = matched ? e.seq : 0;
+  memcpy(row.csi, rec.buf, sizeof(row.csi));
+  const csi_rec::Radio radio = {rec.channel, rec.secondary, rec.sig_mode, rec.mcs,
+                                rec.cwb,     rec.stbc,      rec.sgi};
+  node_rec::row(row, radio);
+}
+
 static void writer_task(void *arg) {
   (void)arg;
-  static const char HEX_DIGITS[] = "0123456789abcdef";
   static char line[96 + 2 * LTF_BYTES + 16];
   CsiRecord rec;
   for (;;) {
     if (xQueueReceive(g_queue, &rec, portMAX_DELAY) != pdTRUE) continue;
-    uint32_t seq = 0;
-    bool ctrl = false;
-    bool matched = find_seq(rec.rx_us, rec.node, &seq, &ctrl);
+    SeqEntry e = {};
+    bool matched = find_seq(rec.rx_us, rec.node, &e);
     for (uint32_t r = 0; !matched && r < SEQ_WAIT_RETRIES; r++) {
       vTaskDelay(1);
-      matched = find_seq(rec.rx_us, rec.node, &seq, &ctrl);
+      matched = find_seq(rec.rx_us, rec.node, &e);
     }
-    if (matched && ctrl) {
+    if (matched && e.ctrl) {
       g_ctrl_csi++;
       g_peers[rec.node - 1].ctrl_csi++;
       continue;
     }
-    const uint8_t step = g_step;
     if (!matched) g_seq_unmatched++;
     // 文字にする前に省く。番号が分からない行は、省く間は残す番か決められないので出さない
-    if (step > 1 && (!matched || !csi_group::keep(seq, step))) {
-      g_skipped++;
-      continue;
+    const uint8_t usb_step = g_step;
+    const uint8_t sd_step = g_sd_step;
+    const bool to_usb = usb_step == 1 || (matched && csi_group::keep(e.seq, usb_step));
+    const bool sd_on = node_rec::rows_on();
+    const bool to_sd = sd_on && (sd_step == 1 || (matched && csi_group::keep(e.seq, sd_step)));
+    if (!to_usb) g_skipped++;
+    if (sd_on && !to_sd) g_sd_skipped++;
+    const bool sd_text = to_sd && !node_rec::packed();
+    size_t len = 0;
+    if (to_usb || sd_text) len = format_row(line, sizeof(line), rec, matched, e.seq);
+    // SD を先にする（シリアルの書き出しは待つことがある）
+    if (sd_text) node_rec::line(line, len);
+    if (to_sd && !sd_text) pack_row(rec, matched, e);
+    if (to_usb) {
+      if (!g_serial_paused) Serial.write(reinterpret_cast<const uint8_t *>(line), len);
+      g_written++;
     }
-    const uint8_t *m = g_group.cfg.macs[rec.node - 1];
-    int pos = snprintf(line, sizeof(line),
-                       "CSI,%lu,%02x%02x%02x%02x%02x%02x,%lld,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,htltf,%u,",
-                       (unsigned long)rec.rx_us, m[0], m[1], m[2], m[3], m[4], m[5],
-                       matched ? static_cast<long long>(seq) : -1LL, rec.rssi_dbm,
-                       rec.noise_floor_dbm, rec.channel, rec.secondary, rec.sig_mode, rec.mcs,
-                       rec.cwb, rec.stbc, rec.sgi, rec.first_word_invalid, LTF_BYTES);
-    for (uint16_t i = 0; i < LTF_BYTES; i++) {
-      const uint8_t b = static_cast<uint8_t>(rec.buf[i]);
-      line[pos++] = HEX_DIGITS[b >> 4];
-      line[pos++] = HEX_DIGITS[b & 0x0F];
-    }
-    const uint32_t crc = crc32_ieee(reinterpret_cast<const uint8_t *>(line), pos);
-    pos += snprintf(line + pos, sizeof(line) - pos, "*%08lx\n", (unsigned long)crc);
-    Serial.write(reinterpret_cast<const uint8_t *>(line), static_cast<size_t>(pos));
-    g_written++;
   }
 }
 
@@ -527,7 +666,7 @@ static void sender_task(void *arg) {
     carry_us += g_send_interval_us;
     vTaskDelayUntil(&wake, carry_us / US_PER_TICK);
     carry_us %= US_PER_TICK;
-    if ((g_group.role & csi_group::ROLE_TX) == 0) continue;
+    if ((g_group.role & csi_group::ROLE_TX) == 0 || g_radio_off || g_muted) continue;
     const uint32_t seq = g_seq;
     const DataPacket d = {DATA_MAGIC, DATA_VERSION, g_group.cfg.gid, g_group.cfg.node, g_tx_qdbm,
                           g_temp_c, 0, g_group.boot, seq, millis()};
@@ -597,33 +736,58 @@ static void format_mac(char out[13], const uint8_t mac[csi_group::MAC_LEN]) {
   snprintf(out, 13, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-// 起動時の見出し。先頭の 2 行と # tx の行は csi-rx と同じ形（PC 側の読み取りをそのまま使うため）
-static void print_header() {
+// 記録の状態（loop だけが読み書きする。電波で配り、NVS にも残す）
+static csi_rec::RecState g_rec;
+static uint32_t g_start_at_ms = 0;  // 記録を始める時刻 [ms]（millis）
+
+// 起動時と SD のファイルの見出し。先頭の 2 行と # tx の行は csi-rx と同じ形（PC 側の読み取りをそのまま使うため）
+static void print_header(Print &out) {
   char mac[13];
   char peer[13] = "000000000000";
   format_mac(mac, g_mac);
   const uint8_t first = first_peer();
   if (first != 0) format_mac(peer, g_group.cfg.macs[first - 1]);
-  note_printf("\n# CSI receiver format=%u\n", FORMAT_VERSION);
-  note_printf("# mac=%s channel=%u tx_mac=%s baud=%lu country=%s role=node tx_power_dbm=%.2f fw=%s "
-              "reset=%s test=%d\n",
-              mac, g_channel, peer, (unsigned long)SERIAL_BAUD, COUNTRY_CODE, tx_power_dbm(),
-              CSI_FW_VERSION, csi_boot::reset_reason_name(), CSI_NODE_TEST);
+  out.printf("# CSI receiver format=%u\n", FORMAT_VERSION);
+  out.printf("# mac=%s channel=%u tx_mac=%s baud=%lu country=%s role=node tx_power_dbm=%.2f fw=%s "
+             "reset=%s test=%d\n",
+             mac, g_channel, peer, (unsigned long)SERIAL_BAUD, COUNTRY_CODE, tx_power_dbm(),
+             CSI_FW_VERSION, csi_boot::reset_reason_name(), CSI_NODE_TEST);
   if (!g_group.ok) {
-    note_printf("# not_grouped reason=%s (set with csikit flash --group)\n", g_group.reason);
+    out.printf("# not_grouped reason=%s (set with csikit flash --group)\n", g_group.reason);
     return;
   }
-  note_printf("# group gid=%04x node=%u nodes=%u roster=%u boot=%lu boots=%lu do=%s step=%u\n",
-              g_group.cfg.gid, g_group.cfg.node, g_group.cfg.count, g_group.cfg.roster,
-              (unsigned long)g_group.boot, (unsigned long)(g_group.boot - g_group.boot0),
-              csi_group::role_name(g_group.role), g_step);
+  out.printf("# group gid=%04x node=%u nodes=%u roster=%u boot=%lu boots=%lu do=%s step=%u\n",
+             g_group.cfg.gid, g_group.cfg.node, g_group.cfg.count, g_group.cfg.roster,
+             (unsigned long)g_group.boot, (unsigned long)(g_group.boot - g_group.boot0),
+             csi_group::role_name(g_group.role), g_step);
   for (uint8_t n = 1; n <= MAX_NODES; n++) {
     if (n == g_group.cfg.node || csi_group::is_zero_mac(g_group.cfg.macs[n - 1])) continue;
     format_mac(peer, g_group.cfg.macs[n - 1]);
-    note_printf("# tx id=%u mac=%s name=N%u%s\n", n, peer, n, n == first ? " primary=1" : "");
+    out.printf("# tx id=%u mac=%s name=N%u%s\n", n, peer, n, n == first ? " primary=1" : "");
   }
-  note_printf("# columns=CSI,rx_us,tx,seq,rssi_dbm,noise_floor_dbm,channel,secondary,sig_mode,"
-              "mcs,cwb,stbc,sgi,first_word_invalid,ltf,len,hex*crc32\n");
+  out.printf("# columns=CSI,rx_us,tx,seq,rssi_dbm,noise_floor_dbm,channel,secondary,sig_mode,"
+             "mcs,cwb,stbc,sgi,first_word_invalid,ltf,len,hex*crc32\n");
+}
+
+// どの記録の一部かを示す行（SD のファイルの見出しと、記録を始めるときのシリアル）
+static void print_session(Print &out, const char *source) {
+  char mac[13];
+  format_mac(mac, g_mac);
+  out.printf("# mesh session sid=%08lx gid=%04x node=%u mac=%s boot=%lu epoch=%lu started_by=%u "
+             "source=%s uptime_ms=%lu usb_step=%u sd_step=%u time_source=%s fw=%s\n",
+             (unsigned long)g_rec.sid, g_group.cfg.gid, g_group.cfg.node, mac, (unsigned long)g_group.boot,
+             (unsigned long)g_rec.epoch, g_rec.by, source, (unsigned long)millis(), g_step, g_sd_step,
+             node_time::source_name(), CSI_FW_VERSION);
+}
+
+static void print_file_header(Print &out, const char *source, int32_t start_in_ms) {
+  char iso[40];
+  if (node_time::format_iso(iso, sizeof(iso), start_in_ms)) out.printf("# capture start=%s\n", iso);
+  print_header(out);
+  print_session(out, source);
+  const csi_power::Status pw = csi_power::read();
+  out.printf("# env temp_c=%d lcd_brightness=%u power_ok=%u charging=%u batt_pct=%d\n", g_temp_c,
+             csi_lcd_brightness(), pw.ok ? 1u : 0u, pw.charging ? 1u : 0u, pw.ok ? pw.level_pct : -1);
 }
 
 static uint8_t default_step() {
@@ -631,7 +795,52 @@ static uint8_t default_step() {
                               USB_ROWS_MAX);
 }
 
+static uint8_t default_sd_step() {
+  return csi_group::auto_step(g_group.cfg.count > 0 ? g_group.cfg.count - 1u : 0u, SEND_RATE_HZ,
+                              SD_ROWS_MAX);
+}
+
 static csi_buttons::Buttons g_buttons;
+
+// ---- 音（ボタンで付けた印が記録に残ったかを、画面を見なくても分かるように） ----------------
+
+constexpr uint8_t SPEAKER_PIN = 25;
+constexpr uint8_t SPEAKER_LEDC_CH = 0;     // 液晶のバックライトは 7 番（M5GFX）なので重ならない
+constexpr uint32_t SPEAKER_DUTY = 128;     // 10 ビット（50% = 512）。1/8 で音量を下げる
+constexpr uint32_t BEEP_MARK_HZ = 2000;    // 印を記録した [Hz]
+constexpr uint32_t BEEP_MARK_MS = 120;     // [ms]
+constexpr uint32_t BEEP_START_HZ = 2600;   // 記録を始めた [Hz]（高く短い）
+constexpr uint32_t BEEP_START_MS = 120;    // [ms]
+constexpr uint32_t BEEP_STOP_HZ = 1300;    // 記録を止めた [Hz]（印より低く、少し長い）
+constexpr uint32_t BEEP_STOP_MS = 250;     // [ms]
+constexpr uint32_t BEEP_NOT_REC_HZ = 500;  // 押したが効かなかった（印を残せない・始められない・止められない）[Hz]（低く長い）
+constexpr uint32_t BEEP_NOT_REC_MS = 400;  // [ms]
+static esp_timer_handle_t g_beep_timer = nullptr;  // 音を止める（SD のファイルを開く間は loop が待たされるので、loop では止めない）
+constexpr uint32_t US_PER_MS = 1000;
+
+static uint32_t g_mark_count = 0;            // この記録で書いた印の数
+constexpr uint32_t MARK_FLASH_MS = 2000;     // 印を付けたことを画面に出す時間 [ms]
+static uint32_t g_mark_flash_until_ms = 0;
+
+static void speaker_init() {
+  ledcAttachPin(SPEAKER_PIN, SPEAKER_LEDC_CH);
+  ledcWriteTone(SPEAKER_LEDC_CH, 0);  // 鳴らさない（GPIO25 を浮かせると雑音が出る）
+  esp_timer_create_args_t args = {};
+  args.callback = [](void *) { ledcWriteTone(SPEAKER_LEDC_CH, 0); };
+  args.name = "beep";
+  if (esp_timer_create(&args, &g_beep_timer) != ESP_OK) g_beep_timer = nullptr;  // 音なしで続ける
+}
+
+static void speaker_beep(uint32_t freq_hz, uint32_t dur_ms) {
+  if (g_beep_timer == nullptr) return;
+  esp_timer_stop(g_beep_timer);  // 鳴っていなければ失敗するが、かまわない
+  ledcWriteTone(SPEAKER_LEDC_CH, freq_hz);
+  ledcWrite(SPEAKER_LEDC_CH, SPEAKER_DUTY);
+  if (esp_timer_start_once(g_beep_timer, dur_ms * US_PER_MS) != ESP_OK) ledcWriteTone(SPEAKER_LEDC_CH, 0);
+}
+
+static void service_radio();  // SD のファイルの転送の間も、合図を送り制御を受ける
+static void begin_join();     // 起動の後、記録を再開する前に仲間の合図を待つ
 
 void setup() {
   Serial.setTxBufferSize(SERIAL_TX_BUFFER);
@@ -642,7 +851,8 @@ void setup() {
 
   g_queue = xQueueCreate(QUEUE_DEPTH, sizeof(CsiRecord));
   g_ctrl_queue = xQueueCreate(CTRL_QUEUE_DEPTH, sizeof(CtrlEvent));
-  if (g_queue == nullptr || g_ctrl_queue == nullptr) halt("xQueueCreate", ESP_ERR_NO_MEM);
+  g_window_queue = xQueueCreate(WINDOW_QUEUE_DEPTH, sizeof(WindowEvent));
+  if (g_queue == nullptr || g_ctrl_queue == nullptr || g_window_queue == nullptr) halt("xQueueCreate", ESP_ERR_NO_MEM);
 
   g_group = csi_group::begin();  // 電波を出す前に起動回数を進める
   for (size_t i = 0; i < MAX_NODES; i++) {
@@ -650,15 +860,23 @@ void setup() {
     g_seen_boot[i] = g_group.seen[i];
   }
   g_step = default_step();
+  g_sd_step = default_sd_step();
+  g_rec = g_group.rec;
   if (g_group.channel >= CHANNEL_MIN && g_group.channel <= CHANNEL_MAX) g_channel = g_group.channel;
   setup_radio();
   check(esp_wifi_get_mac(WIFI_IF_STA, g_mac), "esp_wifi_get_mac");
-  print_header();
+  Serial.write('\n');
+  print_header(Serial);
 
   char label[8] = "N-";
   if (g_group.ok) snprintf(label, sizeof(label), "N%u", g_group.cfg.node);
   csi_lcd_begin(label, "CSI NODE", "fw " CSI_FW_VERSION);
   g_buttons.begin();
+  speaker_init();
+  const SemaphoreHandle_t bus_lock = xSemaphoreCreateMutex();  // 液晶と SD は同じ SPI バスを使う
+  csi_lcd_set_bus_lock(bus_lock);
+  node_rec::begin(bus_lock, print_file_header, service_radio);
+  begin_join();
 
   if (xTaskCreate(writer_task, "csi_writer", WRITER_STACK, nullptr, WRITER_PRIORITY, nullptr) != pdPASS) {
     halt("xTaskCreate writer", ESP_ERR_NO_MEM);
@@ -675,15 +893,42 @@ void setup() {
 // ---- 制御パケットを送る（loop だけが呼ぶ。通し番号が前後しないように） --------------------
 
 static CtrlPacket g_last_sent = {};  // 試験用（REPLAY）に残す
+#if CSI_NODE_TEST
+static CtrlPacket g_last_stop = {};  // 試験用（REPLAYSTOP）: 最後に送った「停止」の合図
+#endif
 
-static void send_ctrl(uint8_t cmd, uint16_t arg, uint32_t ref) {
+static StateBody state_body() {
+  const int32_t left = static_cast<int32_t>(g_start_at_ms - millis());
+  StateBody b = {};
+  b.epoch = g_rec.epoch;
+  b.sid = g_rec.sid;
+  b.rec = g_rec.rec;
+  b.by = g_rec.by;
+  b.start_in_ms = g_rec.rec != 0 && left > 0 ? static_cast<uint16_t>(left) : 0;
+  b.sd = static_cast<uint8_t>(node_rec::state());
+  b.time_src = node_time::direct() ? 2 : node_time::known() ? 1 : 0;
+  b.tz_min = node_time::tz_min();
+  b.unix_ms = node_time::unix_ms();
+  return b;
+}
+
+static void send_packet(uint8_t cmd, uint16_t arg, uint32_t ref, const void *body) {
   static uint32_t s_ctr = 0;
-  if (!g_group.ok) return;
+  if (!g_group.ok || g_radio_off || g_muted) return;
   CtrlPacket c = {CTRL_MAGIC, CTRL_VERSION, g_group.cfg.gid, g_group.cfg.node, cmd, arg, ref,
-                  g_group.boot, ++s_ctr, {}};
+                  g_group.boot, ++s_ctr, {}, {}};
+  memcpy(c.body, body, sizeof(c.body));
   if (!csi_auth::sign(g_group.key, reinterpret_cast<const uint8_t *>(&c), CTRL_SIGNED_LEN, c.tag)) return;
   esp_now_send(BROADCAST_ADDR, reinterpret_cast<const uint8_t *>(&c), sizeof(c));
   g_last_sent = c;
+#if CSI_NODE_TEST
+  if (cmd == CTRL_HELLO && g_rec.epoch > 0 && g_rec.rec == 0) g_last_stop = c;
+#endif
+}
+
+static void send_ctrl(uint8_t cmd, uint16_t arg, uint32_t ref) {
+  const StateBody b = state_body();
+  send_packet(cmd, arg, ref, &b);
 }
 
 static void send_repeated(uint8_t cmd, uint16_t arg, uint32_t ref) {
@@ -736,6 +981,10 @@ static void command_channel(const char *arg) {
   }
   if (!g_group.ok) {
     note_printf("# err cmd=CH reason=no_key\n");
+    return;
+  }
+  if (g_rec.rec != 0) {
+    note_printf("# err cmd=CH reason=recording\n");
     return;
   }
   const uint8_t ch = static_cast<uint8_t>(v);
@@ -794,11 +1043,438 @@ static void follow_channel(uint8_t ch, uint8_t from_node, const char *why) {
               reason == nullptr ? "ok" : reason);
 }
 
+static bool peer_alive(uint8_t node, uint32_t within_ms) {
+  const Peer &p = g_peers[node - 1];
+  return p.hello && millis() - p.hello_ms < within_ms;
+}
+
+static uint16_t alive_mask() {
+  uint16_t mask = 0;
+  for (uint8_t n = 1; n <= MAX_NODES; n++) {
+    if (peer_alive(n, PEER_LOST_MS)) mask |= node_bit(n);
+  }
+  return mask & others_mask();
+}
+
+// ---- 記録の共有（開始・停止） ---------------------------------------------------
+
+struct PeerState {  // 他の機が合図で伝えてきた状態（loop だけが読み書きする）
+  uint32_t epoch = 0;
+  uint8_t sd = 0;  // node_rec::Sd
+};
+static PeerState g_peer_state[MAX_NODES];
+static uint32_t g_burst = 0;             // 合図をすぐに送る残りの回数
+static bool g_receipt_due = false;       // 開始・停止の受領をまだまとめていない
+static uint32_t g_receipt_at_ms = 0;
+static const char *g_ack_cmd = nullptr;  // シリアルから受けた MSTART・MSTOP の応答を待っている
+static uint32_t g_open_sid = 0;          // 今の記録（0 = 無し。SD が無くても入る）
+static bool g_rows_started = false;
+static bool g_closing = false;           // 停止の後、伝票と受領を書くために閉じずにいる
+static uint32_t g_close_at_ms = 0;
+static bool g_joining = false;           // 起動の後、仲間の合図を待っている
+static uint32_t g_join_until_ms = 0;
+static bool g_heard = false;             // 起動の後、仲間の合図を聞いた
+
+// 記録の状態を変える（自分の操作か、他の機から聞いた新しい状態）
+static void set_state(const csi_rec::RecState &next, uint32_t start_at_ms, uint8_t from) {
+  g_rec = next;
+  g_group.rec = next;
+  // 電源が切れても続きから始められるように、配る前に残す。記録中のチャンネルも残す（起動したときに同じ所を聞く）
+  if (!csi_group::save_rec(next)) note_printf("# err cmd=prefs reason=rec\n");
+  if (next.rec != 0 && g_channel != g_group.channel) {
+    g_group.channel = g_channel;
+    if (!csi_group::save_channel(g_channel)) note_printf("# err cmd=prefs reason=channel\n");
+  }
+  g_start_at_ms = start_at_ms;
+  g_burst = STATE_BURST;
+  if (next.rec != 0 && next.sid != g_open_sid) g_rows_started = false;  // 前の記録の値を画面に出さない
+  g_mark_flash_until_ms = millis();  // 「MARK n OK」が残っていても、開始・停止をすぐ画面に出す
+  g_receipt_due = true;
+  g_receipt_at_ms = millis() + RECEIPT_WAIT_MS;
+  note_printf("# mesh state epoch=%lu rec=%u sid=%08lx by=%u from=%u start_in_ms=%ld\n",
+              (unsigned long)next.epoch, next.rec, (unsigned long)next.sid, next.by, from,
+              next.rec != 0 ? static_cast<long>(static_cast<int32_t>(start_at_ms - millis())) : 0L);
+}
+
+static void command_start(const char *source, bool reply) {
+  const char *reason = !g_group.ok ? "no_key" : g_joining ? "joining" : g_rec.rec != 0 ? "already_recording"
+                                                                                      : nullptr;
+  if (reason != nullptr) {
+    if (!reply) speaker_beep(BEEP_NOT_REC_HZ, BEEP_NOT_REC_MS);
+    note_printf("# err cmd=MSTART reason=%s sid=%08lx\n", reason, (unsigned long)g_rec.sid);
+    return;
+  }
+  if (!reply) speaker_beep(BEEP_START_HZ, BEEP_START_MS);
+  csi_rec::RecState next;
+  next.epoch = g_rec.epoch + 1;
+  next.sid = esp_random() | 1u;  // 0 は「無し」の印
+  next.rec = 1;
+  next.by = g_group.cfg.node;
+  g_ack_cmd = reply ? "MSTART" : nullptr;
+  note_printf("# mesh start source=%s\n", source);
+  set_state(next, millis() + START_DELAY_MS, next.by);
+}
+
+static void command_stop(const char *source, bool reply) {
+  const char *reason = !g_group.ok ? "no_key" : g_joining ? "joining" : g_rec.rec == 0 ? "not_recording"
+                                                                                      : nullptr;
+  if (reason != nullptr) {
+    if (!reply) speaker_beep(BEEP_NOT_REC_HZ, BEEP_NOT_REC_MS);
+    note_printf("# err cmd=MSTOP reason=%s\n", reason);
+    return;
+  }
+  if (!reply) speaker_beep(BEEP_STOP_HZ, BEEP_STOP_MS);
+  csi_rec::RecState next = g_rec;
+  next.epoch++;
+  next.rec = 0;
+  next.by = g_group.cfg.node;
+  g_ack_cmd = reply ? "MSTOP" : nullptr;
+  note_printf("# mesh stop source=%s\n", source);
+  set_state(next, millis(), next.by);
+}
+
+// 他の機の合図: 新しい記録の状態を採り、日時を受け取る
+static void handle_state(const CtrlEvent &ev) {
+  StateBody b;
+  memcpy(&b, ev.body, sizeof(b));
+  g_heard = true;
+  g_peer_state[ev.node - 1].epoch = b.epoch;
+  g_peer_state[ev.node - 1].sd = b.sd;
+  // 日時: 知らなければ受け取る。自分で知った機からは毎回受け取り直す（進み方の差をためない）
+  if (b.time_src != 0 && !node_time::direct() && (!node_time::known() || b.time_src == 2)) {
+    const bool first = !node_time::known();
+    node_time::apply(b.unix_ms + (millis() - ev.rx_ms), b.tz_min, node_time::RELAY);
+    if (first) {
+      char iso[40];
+      node_time::format_iso(iso, sizeof(iso));
+      note_printf("# time source=relay from=%u now=%s\n", ev.node, iso);
+    }
+  }
+  csi_rec::RecState next;
+  next.epoch = b.epoch;
+  next.sid = b.sid;
+  next.rec = b.rec != 0 ? 1 : 0;
+  next.by = b.by;
+  if (csi_rec::newer(next, g_rec)) set_state(next, ev.rx_ms + b.start_in_ms, ev.node);
+}
+
+// 受信の一覧の書き出し（# rxlist）。all ならたまりかけの分も出す
+static void write_window(const WindowEvent &ev) {
+  char hex[2 * sizeof(ev.w.bits) + 1];
+  for (size_t i = 0; i < sizeof(ev.w.bits); i++) snprintf(hex + 2 * i, 3, "%02x", ev.w.bits[i]);
+  note_printf("# rxlist node=%u boot=%lu base=%lu bits=%s\n", ev.node, (unsigned long)ev.w.boot,
+              (unsigned long)ev.w.base, hex);
+}
+
+static void poll_windows(bool all) {
+  WindowEvent ev;
+  while (xQueueReceive(g_window_queue, &ev, 0) == pdTRUE) write_window(ev);
+  for (uint8_t n = 1; n <= MAX_NODES; n++) {
+    if (!all && millis() - g_window_ms[n - 1] < WINDOW_IDLE_MS) continue;
+    ev.node = n;
+    portENTER_CRITICAL(&g_seq_mux);
+    ev.w = g_windows[n - 1];
+    g_windows[n - 1] = csi_rec::RxWindow();
+    portEXIT_CRITICAL(&g_seq_mux);
+    if (ev.w.n > 0) write_window(ev);
+  }
+}
+
+// 開始・停止の伝票。全機が同じ epoch・sid で自分の記録に書く
+static void write_ticket(const char *kind) {
+  uint32_t rx_us = 0;
+  rx_us_at(millis(), &rx_us);
+  note_printf("# ticket kind=%s epoch=%lu sid=%08lx by=%u rx_us=%lu\n", kind, (unsigned long)g_rec.epoch,
+              (unsigned long)g_open_sid, g_rec.by, (unsigned long)rx_us);
+}
+
+struct Masks {  // 状態ごとの機の集まり（自分を含む）
+  uint16_t ok, recording, no_card, error, busy;
+};
+static Masks group_masks() {
+  Masks m = {};
+  for (uint8_t n = 1; n <= MAX_NODES; n++) {
+    const uint16_t bit = node_bit(n);
+    const bool me = n == g_group.cfg.node;
+    if (!me && ((others_mask() & bit) == 0 || !peer_alive(n, PEER_LOST_MS) ||
+                g_peer_state[n - 1].epoch != g_rec.epoch)) {
+      continue;
+    }
+    m.ok |= bit;
+    switch (me ? node_rec::state() : static_cast<node_rec::Sd>(g_peer_state[n - 1].sd)) {
+      case node_rec::Sd::RECORDING: m.recording |= bit; break;
+      case node_rec::Sd::NO_CARD: m.no_card |= bit; break;
+      case node_rec::Sd::ERROR: m.error |= bit; break;
+      case node_rec::Sd::READY: m.busy |= bit; break;
+    }
+  }
+  return m;
+}
+
+// 開始・停止の受領をまとめる。全機が揃えばシリアルにすぐ答え、記録には決まった時刻に書く
+static void poll_receipt() {
+  if (!g_receipt_due && g_ack_cmd == nullptr) return;
+  const Masks m = group_masks();
+  const uint16_t all = csi_group::member_mask(g_group.cfg);
+  const bool timeout = static_cast<int32_t>(millis() - g_receipt_at_ms) >= 0;
+  const bool settled = m.ok == all && (g_rec.rec == 0 || (g_rows_started && m.busy == 0));
+  if (!timeout && !(settled && g_ack_cmd != nullptr)) return;
+  char ok[NODES_TEXT_LEN], missing[NODES_TEXT_LEN], rec[NODES_TEXT_LEN], none[NODES_TEXT_LEN],
+      error[NODES_TEXT_LEN];
+  format_nodes(ok, sizeof(ok), m.ok);
+  format_nodes(missing, sizeof(missing), all & ~m.ok);
+  format_nodes(rec, sizeof(rec), m.recording);
+  format_nodes(none, sizeof(none), m.no_card);
+  format_nodes(error, sizeof(error), m.error | (g_rec.rec != 0 ? m.busy : 0));
+  if (g_ack_cmd != nullptr) {
+    note_printf("# ack cmd=%s sid=%08lx epoch=%lu nodes=%u ok=%s missing=%s recording=%s no_card=%s "
+                "error=%s\n",
+                g_ack_cmd, (unsigned long)g_rec.sid, (unsigned long)g_rec.epoch, g_group.cfg.count, ok,
+                missing, rec, none, error);
+    g_ack_cmd = nullptr;
+  }
+  if (timeout && g_receipt_due) {
+    g_receipt_due = false;
+    note_printf("# receipt kind=%s epoch=%lu sid=%08lx ok=%s missing=%s recording=%s no_card=%s error=%s\n",
+                g_rec.rec != 0 ? "start" : "stop", (unsigned long)g_rec.epoch, (unsigned long)g_rec.sid, ok,
+                missing, rec, none, error);
+  }
+}
+
+// 記録の状態に合わせて、SD のファイルを開く・行を受け付ける・閉じる
+static void poll_session() {
+  static bool s_resume = true;  // 起動してから最初に開くファイルは「再開」
+  if (g_joining || !g_group.ok) return;
+  const uint32_t now = millis();
+  const bool want = g_rec.rec != 0;
+  if (g_open_sid != 0 && !g_closing && (!want || g_rec.sid != g_open_sid)) {
+    node_rec::rows(false);
+    poll_windows(true);
+    write_ticket("stop");
+    g_closing = true;
+    g_close_at_ms = now + CLOSE_WAIT_MS;
+  }
+  if (g_closing && (want || static_cast<int32_t>(now - g_close_at_ms) >= 0)) {
+    g_closing = false;
+    g_open_sid = 0;
+    node_rec::close("group");
+  }
+  if (!want) {
+    s_resume = false;
+    return;
+  }
+  // ファイルを開く間は loop が進まない。先に開始の合図を送り終え、他の機が遅れて開かないようにする
+  if (g_open_sid == 0 && g_burst > 0 && static_cast<int32_t>(now - g_start_at_ms) < 0) return;
+  if (g_open_sid == 0) {
+    g_open_sid = g_rec.sid;
+    g_rows_started = false;
+    g_mark_count = 0;
+    g_sd_step = g_step_auto ? default_sd_step() : g_sd_step;
+    const char *source = s_resume ? "resume" : "start";
+    print_session(Serial, source);  // PC につないだ記録にも残す（SD には見出しとして入る）
+    node_rec::open(g_rec.sid, g_group.boot, g_group.cfg.node, source,
+                   static_cast<int32_t>(g_start_at_ms - millis()));
+  }
+  if (!g_rows_started && static_cast<int32_t>(millis() - g_start_at_ms) >= 0) {
+    g_rows_started = true;
+    poll_windows(true);  // 始める前に受けた分は、ここまでの行として分けておく
+    node_rec::rows(true);
+    write_ticket(s_resume ? "resume" : "start");
+    s_resume = false;
+  }
+}
+
+static void begin_join() {
+  // 記録中に再起動したか、NTP を使う設定なら、まず仲間の合図を聞く（記録の状態・日時を受け取れれば NTP は要らない）
+  g_joining = g_rec.rec != 0 || node_time::wifi_configured();
+  g_join_until_ms = millis() + (g_group.ok ? JOIN_WAIT_MS : 0);
+}
+
+static void poll_join() {
+  if (!g_joining) return;
+  const bool timeout = static_cast<int32_t>(millis() - g_join_until_ms) >= 0;
+  if (!timeout && !(g_heard && (node_time::known() || !node_time::wifi_configured()))) return;
+  // 記録中の仲間がいれば、日時が分からなくても先に合流する（NTP の間は受けられない）
+  if (!node_time::known() && node_time::wifi_configured() && !(g_heard && g_rec.rec != 0)) {
+    g_radio_off = true;
+    csi_boot::wait_ms(2 * LOOP_DELAY_MS);  // 送信タスクの送りかけを待つ
+    esp_wifi_set_csi(false);
+    esp_wifi_set_promiscuous(false);
+    esp_now_deinit();
+    node_time::ntp_sync();
+    setup_radio();
+    check(esp_wifi_set_csi(true), "esp_wifi_set_csi");
+    g_radio_off = false;
+  }
+  g_joining = false;
+  g_start_at_ms = millis();
+  note_printf("# mesh join heard=%u rec=%u sid=%08lx epoch=%lu time_source=%s\n", g_heard ? 1u : 0u,
+              g_rec.rec, (unsigned long)g_rec.sid, (unsigned long)g_rec.epoch, node_time::source_name());
+}
+
+// ---- 印（伝票） ---------------------------------------------------------------
+
+struct OutMark {  // 自分が付けた印（全機の受領が揃うまで送り直す）
+  bool active = false;
+  bool reply = false;  // シリアルから受けた（応答を返す）
+  MarkBody body = {};
+  uint32_t pressed_ms = 0;
+  uint32_t next_ms = 0;
+  uint32_t sent = 0;
+  uint16_t acked = 0;
+};
+constexpr size_t OUT_MARKS = 8;
+static OutMark g_out_marks[OUT_MARKS];
+struct SeenMark {
+  uint32_t boot;
+  uint32_t n;
+  uint8_t node;
+};
+constexpr size_t SEEN_MARKS = 32;
+static SeenMark g_seen_marks[SEEN_MARKS] = {};
+static size_t g_seen_next = 0;
+
+static bool seen_mark(const MarkBody &b) {
+  for (const SeenMark &s : g_seen_marks) {
+    if (s.node == b.node && s.boot == b.boot && s.n == b.n) return true;
+  }
+  g_seen_marks[g_seen_next++ % SEEN_MARKS] = {b.boot, b.n, b.node};
+  return false;
+}
+
+static uint16_t age_ms(uint32_t since_ms) {
+  const uint32_t age = millis() - since_ms;
+  return age < UINT16_MAX ? static_cast<uint16_t>(age) : UINT16_MAX;
+}
+
+static void format_ev(char *out, size_t n, const MarkBody &b) {
+  snprintf(out, n, "%u-%lu-%lu", b.node, (unsigned long)b.boot, (unsigned long)b.n);
+}
+
+// 印を自分の記録に書く。押した時刻は、この機の受信時刻に直して残す（遅れて届いても位置がずれない）
+static void write_mark(const MarkBody &b, uint32_t pressed_ms, const char *source) {
+  char ev[32];
+  char label[MARK_LABEL_LEN + 1] = {};
+  format_ev(ev, sizeof(ev), b);
+  memcpy(label, b.label, MARK_LABEL_LEN);
+  uint32_t rx_us = 0;
+  const bool have = rx_us_at(pressed_ms, &rx_us);
+  if (b.kind == MARK_CANCEL) {
+    note_printf("# cancel ev=%s target=%s sid=%08lx from=%u\n", ev, label, (unsigned long)b.sid, b.node);
+    return;
+  }
+  g_mark_count++;
+  g_mark_flash_until_ms = millis() + MARK_FLASH_MS;
+  char us[12] = "-1";
+  if (have) snprintf(us, sizeof(us), "%lu", (unsigned long)rx_us);
+  note_printf("# mark ev=%s label=%s rx_us=%s sid=%08lx from=%u source=%s age_ms=%u recording=%u\n", ev,
+              label, us, (unsigned long)b.sid, b.node, source, age_ms(pressed_ms),
+              node_rec::rows_on() ? 1u : 0u);
+}
+
+static bool valid_label(const char *text) {
+  const size_t n = strlen(text);
+  if (n == 0 || n > MARK_LABEL_LEN) return false;
+  for (size_t i = 0; i < n; i++) {
+    if (!isalnum(static_cast<unsigned char>(text[i])) && text[i] != '_' && text[i] != '-') return false;
+  }
+  return true;
+}
+
+static void command_mark(uint8_t kind, const char *label, const char *source, bool reply) {
+  static uint32_t s_n = 0;
+  const char *cmd = kind == MARK_CANCEL ? "MCANCEL" : "MMARK";
+  const uint32_t pressed_ms = millis();
+  OutMark *slot = nullptr;
+  for (OutMark &o : g_out_marks) {
+    if (!o.active) slot = &o;
+  }
+  const char *reason = !g_group.ok                                ? "no_key"
+                       : g_rec.rec == 0 || g_open_sid != g_rec.sid ? "not_recording"
+                       : !valid_label(label)                       ? "bad_label"
+                       : slot == nullptr                           ? "busy"
+                                                                   : nullptr;
+  if (reason != nullptr) {
+    if (!reply) speaker_beep(BEEP_NOT_REC_HZ, BEEP_NOT_REC_MS);
+    note_printf("# err cmd=%s reason=%s\n", cmd, reason);
+    return;
+  }
+  if (!reply) speaker_beep(BEEP_MARK_HZ, BEEP_MARK_MS);
+  OutMark o;
+  o.active = true;
+  o.reply = reply;
+  o.pressed_ms = pressed_ms;
+  o.next_ms = pressed_ms;
+  o.body.sid = g_rec.sid;
+  o.body.boot = g_group.boot;
+  o.body.n = ++s_n;
+  o.body.node = g_group.cfg.node;
+  o.body.kind = kind;
+  memcpy(o.body.label, label, strlen(label));
+  write_mark(o.body, pressed_ms, source);
+  *slot = o;
+}
+
+static void poll_marks() {
+  const uint16_t want = others_mask();
+  for (OutMark &o : g_out_marks) {
+    if (!o.active) continue;
+    const bool done = (o.acked & want) == want;
+    if (!done && static_cast<int32_t>(millis() - o.next_ms) < 0) continue;
+    if (!done && o.sent < MARK_ATTEMPTS) {
+      o.sent++;
+      o.next_ms = millis() + MARK_RETRY_MS;
+      o.body.age_ms = age_ms(o.pressed_ms);
+      send_packet(CTRL_MARK, o.body.node, o.body.n, &o.body);
+      continue;
+    }
+    o.active = false;
+    char ev[32], ok[NODES_TEXT_LEN], missing[NODES_TEXT_LEN];
+    format_ev(ev, sizeof(ev), o.body);
+    format_nodes(ok, sizeof(ok), o.acked | node_bit(g_group.cfg.node));
+    format_nodes(missing, sizeof(missing), want & ~o.acked);
+    note_printf("# receipt kind=mark ev=%s ok=%s missing=%s attempts=%lu\n", ev, ok, missing,
+                (unsigned long)o.sent);
+    if (o.reply) {
+      note_printf("# ack cmd=%s ev=%s ok=%s missing=%s\n", o.body.kind == MARK_CANCEL ? "MCANCEL" : "MMARK",
+                  ev, ok, missing);
+    }
+  }
+}
+
+static void handle_mark(const CtrlEvent &ev) {
+  MarkBody b;
+  memcpy(&b, ev.body, sizeof(b));
+  if (ev.cmd == CTRL_MARK_ACK) {
+    if (b.node != g_group.cfg.node || b.boot != g_group.boot) return;
+    for (OutMark &o : g_out_marks) {
+      if (o.active && o.body.n == b.n) o.acked |= node_bit(ev.node);
+    }
+    return;
+  }
+  if (b.node == g_group.cfg.node || b.node == 0 || b.node > MAX_NODES) return;  // 自分の印が中継で戻った
+  send_packet(CTRL_MARK_ACK, b.node, b.n, &b);  // 送り直しにも毎回答える（受領が届いていないため）
+  if (seen_mark(b)) return;
+  char label[MARK_LABEL_LEN + 1] = {};
+  memcpy(label, b.label, MARK_LABEL_LEN);
+  if (!valid_label(label)) return;
+  const uint32_t pressed_ms = ev.rx_ms - b.age_ms;
+  write_mark(b, pressed_ms, "radio");
+  b.age_ms = age_ms(pressed_ms);
+  send_packet(CTRL_MARK, b.node, b.n, &b);  // 1 回だけ中継する（印を付けた機から直接届かない機のため）
+}
+
 static void handle_ctrl() {
   CtrlEvent ev;
   while (xQueueReceive(g_ctrl_queue, &ev, 0) == pdTRUE) {
+    if (ev.cmd == CTRL_MARK || ev.cmd == CTRL_MARK_ACK) {
+      handle_mark(ev);
+      continue;
+    }
+    handle_state(ev);
+    if (ev.cmd == CTRL_HELLO) continue;
     if (ev.cmd == CTRL_CH_PREP) {
-      if (ev.arg < CHANNEL_MIN || ev.arg > CHANNEL_MAX) continue;
+      if (ev.arg < CHANNEL_MIN || ev.arg > CHANNEL_MAX || g_rec.rec != 0) continue;  // 記録中は変えない
       // 別の機の予告を受けている間は、後から来た予告に了解しない（始めた機は了解が揃わず取りやめる）
       if (g_prep_node != 0 && (g_prep_node != ev.node || g_prep_ref != ev.ref) &&
           millis() - g_prep_ms < CH_PREP_VALID_MS) {
@@ -825,19 +1501,6 @@ static void handle_ctrl() {
   }
 }
 
-static bool peer_alive(uint8_t node, uint32_t within_ms) {
-  const Peer &p = g_peers[node - 1];
-  return p.hello && millis() - p.hello_ms < within_ms;
-}
-
-static uint16_t alive_mask() {
-  uint16_t mask = 0;
-  for (uint8_t n = 1; n <= MAX_NODES; n++) {
-    if (peer_alive(n, PEER_LOST_MS)) mask |= node_bit(n);
-  }
-  return mask & others_mask();
-}
-
 // 全機が揃ったチャンネルを NVS に残す（変わったときだけ。次の起動はここから始める）
 static void save_channel_if_complete() {
   const uint16_t want = others_mask();
@@ -853,7 +1516,8 @@ static void check_watchdog() {
   static uint32_t s_wait_ms = WATCHDOG_MS;
   static uint32_t s_step = 0;
   const uint32_t now = millis();
-  if (!g_group.ok || g_prep_node != 0 || alive_mask() != 0) {
+  // 記録中は探しに行かない（離れていた機が同じチャンネルに戻って合流できるように）
+  if (!g_group.ok || g_prep_node != 0 || alive_mask() != 0 || g_rec.rec != 0 || g_joining) {
     s_since_ms = now;
     s_wait_ms = WATCHDOG_MS;
     s_step = 0;
@@ -885,6 +1549,16 @@ static void save_seen_if_changed() {
 
 // ---- シリアルの命令 ----------------------------------------------------------
 
+static const char *sd_name(node_rec::Sd sd) {
+  switch (sd) {
+    case node_rec::Sd::NO_CARD: return "no_card";
+    case node_rec::Sd::READY: return "ready";
+    case node_rec::Sd::RECORDING: return "recording";
+    case node_rec::Sd::ERROR: return "error";
+  }
+  return "unknown";
+}
+
 static void command_who() {
   char mac[13];
   char peer[13] = "000000000000";
@@ -892,12 +1566,13 @@ static void command_who() {
   const uint8_t first = first_peer();
   if (first != 0) format_mac(peer, g_group.cfg.macs[first - 1]);
   note_printf("# who role=node mac=%s channel=%u format=%u tx_mac=%s auth=%s tx_power_dbm=%.2f fw=%s "
-              "paired=%u gid=%04x node=%u nodes=%u roster=%u boot=%lu boots=%lu do=%s reason=%s\n",
+              "paired=%u gid=%04x node=%u nodes=%u roster=%u boot=%lu boots=%lu do=%s rec=%u sd=%s time=%s "
+              "reason=%s\n",
               mac, g_channel, FORMAT_VERSION, peer, g_group.ok ? "on" : "off_no_key", tx_power_dbm(),
               CSI_FW_VERSION, g_group.ok ? 1u : 0u, g_group.cfg.gid, g_group.cfg.node,
               g_group.cfg.count, g_group.cfg.roster, (unsigned long)g_group.boot,
               (unsigned long)(g_group.boot - g_group.boot0), csi_group::role_name(g_group.role),
-              g_group.reason);
+              g_rec.rec, sd_name(node_rec::state()), node_time::source_name(), g_group.reason);
 }
 
 static void command_mstat() {
@@ -910,15 +1585,22 @@ static void command_mstat() {
     if ((want & node_bit(n)) == 0) continue;
     const Peer &p = g_peers[n - 1];
     note_printf("# mstat node=%u state=%s heard_ms=%ld frames=%lu missing=%lu restarts=%lu boot=%lu "
-                "rssi_dbm=%d\n",
+                "rssi_dbm=%d sd=%s epoch=%lu\n",
                 n, peer_alive(n, PEER_LOST_MS) ? "ok" : p.hello ? "lost" : "never",
                 p.hello ? static_cast<long>(millis() - p.hello_ms) : -1L, (unsigned long)p.frames,
-                (unsigned long)p.missing, (unsigned long)p.restarts, (unsigned long)p.boot, p.rssi_dbm);
+                (unsigned long)p.missing, (unsigned long)p.restarts, (unsigned long)p.boot, p.rssi_dbm,
+                p.hello ? sd_name(static_cast<node_rec::Sd>(g_peer_state[n - 1].sd)) : "unknown",
+                (unsigned long)g_peer_state[n - 1].epoch);
   }
   char missing[NODES_TEXT_LEN];
   format_nodes(missing, sizeof(missing), want & ~alive_mask());
-  note_printf("# ack cmd=MSTAT node=%u nodes=%u channel=%u missing=%s\n", g_group.cfg.node,
-              g_group.cfg.count, g_channel, missing);
+  char iso[40] = "-";
+  node_time::format_iso(iso, sizeof(iso));
+  note_printf("# ack cmd=MSTAT node=%u nodes=%u channel=%u missing=%s rec=%u sid=%08lx epoch=%lu by=%u sd=%s "
+              "file=%s now=%s time_source=%s\n",
+              g_group.cfg.node, g_group.cfg.count, g_channel, missing, g_rec.rec, (unsigned long)g_rec.sid,
+              (unsigned long)g_rec.epoch, g_rec.by, sd_name(node_rec::state()), node_rec::file_name(), iso,
+              node_time::source_name());
 }
 
 static void command_role(const char *arg) {
@@ -928,6 +1610,10 @@ static void command_role(const char *arg) {
   if (strcmp(arg, "BOTH") == 0) role = csi_group::ROLE_BOTH;
   if (role == 0) {
     note_printf("# err cmd=ROLE reason=bad_arg\n");
+    return;
+  }
+  if (g_rec.rec != 0) {
+    note_printf("# err cmd=ROLE reason=recording\n");
     return;
   }
   if (!g_group.ok || !csi_group::save_role(role)) {
@@ -943,14 +1629,16 @@ static void command_step(const char *arg) {
   if (strcmp(arg, "AUTO") == 0) {
     g_step_auto = true;
     g_step = default_step();
+    g_sd_step = default_sd_step();
   } else if (csi_group::parse_uint(arg, 1, csi_group::MAX_STEP, &v) && csi_group::valid_step(v)) {
     g_step_auto = false;
     g_step = static_cast<uint8_t>(v);
+    g_sd_step = g_step;
   } else {
     note_printf("# err cmd=STEP reason=bad_arg\n");
     return;
   }
-  note_printf("# ack cmd=STEP step=%u auto=%u\n", g_step, g_step_auto ? 1u : 0u);
+  note_printf("# ack cmd=STEP step=%u sd_step=%u auto=%u\n", g_step, g_sd_step, g_step_auto ? 1u : 0u);
 }
 
 static void command_tx_power(const char *arg) {
@@ -959,6 +1647,10 @@ static void command_tx_power(const char *arg) {
   if (end == arg || *end != '\0' || !(dbm >= TX_POWER_MIN_DBM && dbm <= TX_POWER_MAX_DBM)) {
     note_printf("# err cmd=TXP reason=out_of_range min=%.0f max=%.0f\n", TX_POWER_MIN_DBM,
                 TX_POWER_MAX_DBM);
+    return;
+  }
+  if (g_rec.rec != 0) {
+    note_printf("# err cmd=TXP reason=recording\n");
     return;
   }
   const esp_err_t err = esp_wifi_set_max_tx_power(static_cast<int8_t>(lroundf(dbm * QDBM_PER_DBM)));
@@ -1021,6 +1713,39 @@ static void command_forge() {
   esp_now_send(BROADCAST_ADDR, reinterpret_cast<const uint8_t *>(&c), sizeof(c));
   note_printf("# ack cmd=FORGE\n");
 }
+
+static uint32_t g_mute_until_ms = 0;
+static uint32_t g_replay_until_ms = 0;
+
+// 試験用: 指定した秒数だけ、電波の届かない所へ移ったふりをする
+static void command_mute(const char *arg) {
+  g_mute_until_ms = millis() + strtoul(arg, nullptr, 10) * 1000;
+  g_muted = true;
+  note_printf("# ack cmd=MUTE\n");
+}
+
+// 試験用: 録音しておいた「停止」の合図を、指定した秒数だけ流し続ける（記録が止まらないはず）
+static void command_replay_stop(const char *arg) {
+  if (g_last_stop.magic != CTRL_MAGIC) {
+    note_printf("# err cmd=REPLAYSTOP reason=nothing_saved\n");
+    return;
+  }
+  g_replay_until_ms = millis() + strtoul(arg, nullptr, 10) * 1000;
+  StateBody b;
+  memcpy(&b, g_last_stop.body, sizeof(b));
+  note_printf("# ack cmd=REPLAYSTOP epoch=%lu\n", (unsigned long)b.epoch);
+}
+
+static void poll_test() {
+  if (g_muted && static_cast<int32_t>(millis() - g_mute_until_ms) >= 0) {
+    g_muted = false;
+    note_printf("# mute end\n");
+  }
+  if (g_replay_until_ms != 0) {
+    esp_now_send(BROADCAST_ADDR, reinterpret_cast<const uint8_t *>(&g_last_stop), sizeof(g_last_stop));
+    if (static_cast<int32_t>(millis() - g_replay_until_ms) >= 0) g_replay_until_ms = 0;
+  }
+}
 #endif
 
 // 知らない命令に答えるときの名前。鍵の断片を画面に返さないよう、英大文字だけの短い語に限る
@@ -1033,8 +1758,22 @@ static void command_unknown(const char *line) {
 }
 
 static void handle_command(char *line) {
+  if (node_time::command(line) || node_rec::command(line)) return;
   if (strcmp(line, "WHO") == 0) {
     command_who();
+  } else if (strcmp(line, "HEAD") == 0) {
+    print_header(Serial);
+    note_printf("# ack cmd=HEAD\n");
+  } else if (strcmp(line, "MSTART") == 0) {
+    command_start("serial", true);
+  } else if (strcmp(line, "MSTOP") == 0) {
+    command_stop("serial", true);
+  } else if (strcmp(line, "MMARK") == 0) {
+    command_mark(MARK_NOTE, "serial", "serial", true);
+  } else if (strncmp(line, "MMARK ", 6) == 0) {
+    command_mark(MARK_NOTE, line + 6, "serial", true);
+  } else if (strncmp(line, "MCANCEL ", 8) == 0) {
+    command_mark(MARK_CANCEL, line + 8, "serial", true);
   } else if (strcmp(line, "MSTAT") == 0) {
     command_mstat();
   } else if (strncmp(line, "CH ", 3) == 0) {
@@ -1064,6 +1803,10 @@ static void handle_command(char *line) {
     command_replay();
   } else if (strcmp(line, "FORGE") == 0) {
     command_forge();
+  } else if (strncmp(line, "MUTE ", 5) == 0) {
+    command_mute(line + 5);
+  } else if (strncmp(line, "REPLAYSTOP ", 11) == 0) {
+    command_replay_stop(line + 11);
 #endif
   } else {
     command_unknown(line);
@@ -1097,18 +1840,41 @@ static void poll_commands() {
 
 // ---- 1 秒ごとの報告と液晶 ------------------------------------------------------
 
-// 書き出しが追いつかない秒が続いたら 1 段下げる（AUTO のときだけ。戻すのは STEP AUTO か再起動）
-static void adjust_step(uint32_t new_drops) {
-  static uint32_t s_bad_sec = 0;
-  s_bad_sec = new_drops > 0 ? s_bad_sec + 1 : 0;
-  if (!g_step_auto || s_bad_sec < STEP_DOWN_AFTER || g_step >= csi_group::MAX_STEP) return;
-  s_bad_sec = 0;
-  const uint8_t from = g_step;
-  g_step = from * 2;
-  note_printf("# step from=%u to=%u reason=dropped\n", from, g_step);
+// 書き出しが追いつかない秒が続いたら 1 段下げる（AUTO のときだけ。戻すのは STEP AUTO か次の記録）。
+// queue_drops = CSI のキューのあふれ（USB の文字の書き出しが最も重いので、先に USB の段を下げる）、
+// sd_drops = SD のバッファのあふれ
+static void adjust_step(uint32_t queue_drops, uint32_t sd_drops) {
+  static uint32_t s_queue_sec = 0;
+  static uint32_t s_sd_sec = 0;
+  s_queue_sec = queue_drops > 0 ? s_queue_sec + 1 : 0;
+  s_sd_sec = sd_drops > 0 ? s_sd_sec + 1 : 0;
+  if (!g_step_auto) return;
+  if (s_queue_sec >= STEP_DOWN_AFTER) {
+    s_queue_sec = 0;
+    if (g_step < csi_group::MAX_STEP) {
+      g_step = g_step * 2;
+      note_printf("# step dest=usb to=%u reason=dropped\n", g_step);
+    } else if (g_sd_step < csi_group::MAX_STEP) {
+      g_sd_step = g_sd_step * 2;
+      note_printf("# step dest=sd to=%u reason=dropped\n", g_sd_step);
+    }
+  }
+  if (s_sd_sec >= STEP_DOWN_AFTER && g_sd_step < csi_group::MAX_STEP) {
+    s_sd_sec = 0;
+    g_sd_step = g_sd_step * 2;
+    note_printf("# step dest=sd to=%u reason=sd_buffer\n", g_sd_step);
+  }
 }
 
+// 1 秒ごとの表示に使った値（状態が変わったとき、次の 1 秒を待たずに出し直すため）
+static float g_lcd_send_hz = 0.0f;
+static float g_lcd_recv_hz = 0.0f;
+static float g_lcd_loss_pct = 0.0f;
+
 static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
+  g_lcd_send_hz = send_hz;
+  g_lcd_recv_hz = recv_hz;
+  g_lcd_loss_pct = loss_pct;
   CsiLcdStatus st = {};
   const uint8_t alive = static_cast<uint8_t>(__builtin_popcount(alive_mask()) + 1);
   char missing[NODES_TEXT_LEN];
@@ -1116,6 +1882,30 @@ static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
     const bool fresh_board = strcmp(g_group.reason, "not_grouped") == 0;
     st.level = fresh_board ? CSI_LCD_WARN : CSI_LCD_ERROR;
     snprintf(st.state, sizeof(st.state), fresh_board ? "NOT GROUPED" : "NVS ERROR");
+  } else if (static_cast<int32_t>(g_mark_flash_until_ms - millis()) > 0) {
+    st.level = CSI_LCD_WARN;
+    snprintf(st.state, sizeof(st.state), "MARK %lu OK", (unsigned long)g_mark_count);
+  } else if (g_rec.rec != 0 && !g_joining && !g_rows_started) {
+    st.level = CSI_LCD_WARN;
+    snprintf(st.state, sizeof(st.state), "STARTING");
+  } else if (g_rec.rec == 0 && node_rec::state() == node_rec::Sd::RECORDING) {
+    st.level = CSI_LCD_WARN;  // 止めたが、この機のファイルをまだ閉じていない（電源を切らない）
+    snprintf(st.state, sizeof(st.state), "SAVING");
+  } else if (g_rec.rec != 0) {
+    const Masks m = group_masks();
+    const unsigned recording = __builtin_popcount(m.recording);
+    const node_rec::Sd sd = node_rec::state();
+    st.level = sd == node_rec::Sd::ERROR           ? CSI_LCD_ERROR
+               : recording == g_group.cfg.count ? CSI_LCD_OK
+                                                 : CSI_LCD_WARN;
+    if (alive == 1) {
+      snprintf(st.state, sizeof(st.state), "REC ALONE");
+    } else if (recording == g_group.cfg.count) {
+      snprintf(st.state, sizeof(st.state), "REC %u/%u", recording, g_group.cfg.count);
+    } else {
+      format_nodes(missing, sizeof(missing), csi_group::member_mask(g_group.cfg) & ~m.recording);
+      snprintf(st.state, sizeof(st.state), "REC %u/%u no %.6s", recording, g_group.cfg.count, missing);
+    }
   } else if (alive < g_group.cfg.count) {
     st.level = CSI_LCD_WARN;
     format_nodes(missing, sizeof(missing), others_mask() & ~alive_mask());
@@ -1130,10 +1920,42 @@ static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
            csi_group::role_name(g_group.role), g_step);
   snprintf(st.lines[2], sizeof(st.lines[2]), "send %.0f  recv %.0f Hz", send_hz, recv_hz);
   snprintf(st.lines[3], sizeof(st.lines[3]), "loss %.1f%%  drop %lu", loss_pct, (unsigned long)g_dropped);
-  snprintf(st.lines[4], sizeof(st.lines[4]), "boot %lu  gid %04x",
-           (unsigned long)(g_group.boot - g_group.boot0), g_group.cfg.gid);
+  snprintf(st.lines[4], sizeof(st.lines[4]), "SD %s %.5s %.0fM", sd_name(node_rec::state()),
+           node_rec::file_name(), node_rec::total_bytes() / 1048576.0);
+  if (node_rec::state() == node_rec::Sd::RECORDING) st.line_fg[4] = CSI_LCD_TEXT_RED;
   csi_lcd_format_uptime(st.lines[5], sizeof(st.lines[5]), millis());
+  char iso[40];
+  if (node_time::format_iso(iso, sizeof(iso))) snprintf(st.state_right, sizeof(st.state_right), "%.5s", iso + 11);
+#if CSI_NODE_TEST
+  static char s_shown[CSI_LCD_STATE_LEN + 1] = "";  // 試験用: 帯の文字が変わった時刻をシリアルで確かめる
+  if (strcmp(s_shown, st.state) != 0) {
+    strcpy(s_shown, st.state);
+    note_printf("# lcd state=\"%s\"\n", st.state);
+  }
+#endif
   csi_lcd_post(st);
+}
+
+// この機の記録の状態・SD・印の表示が変わったら、または記録中の機が増えたら、すぐ画面に出す。
+// 減ったときは 1 秒ごとの表示に任せる（合図が続けて欠けただけで、画面がちらつかないように）
+static void refresh_lcd_if_changed() {
+  struct Shown {
+    bool rec, started, mark;
+    node_rec::Sd sd;
+    uint32_t recording;
+  };
+  static Shown s = {};
+  Shown n = {};
+  n.rec = g_rec.rec != 0;
+  n.started = g_rows_started;
+  n.mark = static_cast<int32_t>(g_mark_flash_until_ms - millis()) > 0;
+  n.sd = node_rec::state();
+  n.recording = group_masks().recording;
+  const bool changed = n.rec != s.rec || n.started != s.started || n.mark != s.mark || n.sd != s.sd ||
+                       (n.recording & ~s.recording) != 0;
+  s = n;
+  if (!changed) return;
+  post_lcd(g_lcd_send_hz, g_lcd_recv_hz, g_lcd_loss_pct);
 }
 
 static void report(uint32_t elapsed_ms) {
@@ -1191,31 +2013,77 @@ static void report(uint32_t elapsed_ms) {
     }
     if (sum_frames + sum_missing > 0) loss_pct = 100.0f * sum_missing / (sum_frames + sum_missing);
   }
-  adjust_step(dropped - s_dropped);
+  static uint32_t s_sd_lost = 0;
+  const uint32_t sd_lost = node_rec::counts().rows_lost;
+  node_rec::report();
+  if (node_rec::is_open()) {
+    note_printf("# sdrows step=%u skipped=%lu queue_dropped=%lu window_lost=%lu\n", g_sd_step,
+                (unsigned long)g_sd_skipped, (unsigned long)dropped, (unsigned long)g_window_lost);
+  }
+  uint32_t rx_us = 0;
+  if (node_time::known() && rx_us_at(millis(), &rx_us)) {  // 受信時刻と日時の対応（記録どうしを大まかに揃える）
+    note_printf("# clock rx_us=%lu unix_ms=%lld source=%s\n", (unsigned long)rx_us,
+                (long long)node_time::unix_ms(), node_time::source_name());
+  }
+  adjust_step(dropped - s_dropped, sd_lost > s_sd_lost ? sd_lost - s_sd_lost : 0);
+  s_sd_lost = sd_lost;
   post_lcd(send_hz, recv_hz, loss_pct);
   s_matched = matched;
   s_dropped = dropped;
   s_seq = seq;
 }
 
+// 合図を送り、届いた制御を処理する（loop と、SD のファイルの転送の間に呼ぶ）
+static void send_hello_if_due() {
+  static uint32_t s_hello_ms = 0;
+  static node_rec::Sd s_sd = node_rec::Sd::NO_CARD;
+  const uint32_t now = millis();
+  const node_rec::Sd sd = node_rec::state();
+  if (now - s_hello_ms < HELLO_INTERVAL_MS && g_burst == 0 && sd == s_sd) return;
+  s_hello_ms = now;
+  s_sd = sd;
+  if (g_burst > 0) g_burst--;
+  send_ctrl(CTRL_HELLO, g_channel, 0);
+}
+
+static void service_radio() {
+  if (csi_boot::watchdog_on()) esp_task_wdt_reset();
+  handle_ctrl();
+  send_hello_if_due();
+}
+
 void loop() {
   static uint32_t s_report_ms = millis();
-  static uint32_t s_hello_ms = 0;
   delay(LOOP_DELAY_MS);
   poll_commands();
   handle_ctrl();
+  poll_join();
+  poll_session();
+  node_rec::poll();
+  poll_receipt();
+  poll_marks();
+  poll_windows(false);
   save_channel_if_complete();
   check_watchdog();
   save_seen_if_changed();
-  const csi_buttons::Action action = g_buttons.poll();
-  if (action == csi_buttons::Action::BRIGHTNESS || action == csi_buttons::Action::WAKE) {
-    note_printf("# lcd brightness=%u source=button\n", csi_lcd_brightness());
+#if CSI_NODE_TEST
+  poll_test();
+#endif
+  switch (g_buttons.poll()) {
+    case csi_buttons::Action::A: command_start("button", false); break;
+    case csi_buttons::Action::B: command_stop("button", false); break;
+    case csi_buttons::Action::C_SHORT:
+      command_mark(MARK_NOTE, MARK_DEFAULT_LABEL, "button", false);
+      break;
+    case csi_buttons::Action::BRIGHTNESS:
+    case csi_buttons::Action::WAKE:
+      note_printf("# lcd brightness=%u source=button\n", csi_lcd_brightness());
+      break;
+    case csi_buttons::Action::NONE: break;
   }
+  send_hello_if_due();
+  refresh_lcd_if_changed();
   const uint32_t now = millis();
-  if (now - s_hello_ms >= HELLO_INTERVAL_MS) {
-    s_hello_ms = now;
-    send_ctrl(CTRL_HELLO, g_channel, 0);
-  }
   if (now - s_report_ms >= REPORT_INTERVAL_MS) {
     report(now - s_report_ms);
     s_report_ms = now;

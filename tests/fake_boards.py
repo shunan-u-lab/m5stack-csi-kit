@@ -13,6 +13,7 @@ ZERO_MAC = "0" * 12
 _PAIRSET = re.compile(r"^PAIRSET (\S+) (\S+)$")
 _HEX12 = re.compile(r"^[0-9a-fA-F]{12}$")
 _HEX32 = re.compile(r"^[0-9a-fA-F]{32}$")
+_TIME = re.compile(r"^TIME (\d+) (-?\d+)$")
 _CH = re.compile(r"^CH (\d+)$")
 _TXPS = re.compile(r"^TXPS (\S+)$")
 _GROUPSET = re.compile(r"^GROUPSET ([0-9a-f]{4}) (\d+) (\d+) (\S+) (\d+) ([0-9a-f]{32})$")
@@ -46,6 +47,8 @@ class FakeDevice:
     boot: int = 0
     duty: str = "both"
     missing_nodes: str = "-"  # 電波で見えない機番号（MSTAT・CH の missing=）
+    recording: bool = False
+    no_card: str = "-"  # SD カードの無い機番号
 
     @property
     def baud(self) -> int:
@@ -153,7 +156,8 @@ class FakeDevice:
                     f"missing={0 if n in gone else 10} restarts=0 boot={self.boot} rssi_dbm=-40"
                     for n in self.members if n != self.node]
             return [*rows, f"# ack cmd=MSTAT node={self.node} nodes={len(self.members)} "
-                           f"channel={self.channel} missing={self.missing_nodes}"]
+                           f"channel={self.channel} missing={self.missing_nodes} "
+                           f"rec={int(self.recording)} sid=7f3a91c2 sd=ready now=-"]
         if m := _CH.match(line):
             if gone:
                 return [f"# err cmd=CH reason=no_ack channel={m.group(1)} "
@@ -161,10 +165,29 @@ class FakeDevice:
             self.channel = int(m.group(1))
             return [f"# ack cmd=CH channel={self.channel} nodes={len(self.members)} attempts=1 "
                     "verify_ms=20"]
+        if _TIME.match(line):
+            return ["# ack cmd=TIME now=2027-01-15T14:00:00.000+09:00"]
+        if name in ("MSTART", "MSTOP", "MMARK"):
+            return [self.handle_recording(line)]
         if name == "ROLE":
             self.duty = line.split()[1].lower()
             return [f"# ack cmd=ROLE do={self.duty}"]
         return [f"# err cmd={name if name.isupper() else '?'} reason=unknown"]
+
+    def handle_recording(self, line: str) -> str:
+        """記録の開始・停止・印に応答する."""
+        name = line.split()[0]
+        if self.recording == (name == "MSTART"):
+            reason = "already_recording" if self.recording else "not_recording"
+            return f"# err cmd={name} reason={reason}"
+        ok = ",".join(str(n) for n in self.members if str(n) not in self.missing_nodes.split(","))
+        if name == "MMARK":
+            return (f"# ack cmd=MMARK ev={self.node}-{self.boot}-1 ok={ok} "
+                    f"missing={self.missing_nodes}")
+        self.recording = name == "MSTART"
+        cards = ",".join(n for n in ok.split(",") if n not in self.no_card.split(",")) or "-"
+        return (f"# ack cmd={name} sid=7f3a91c2 epoch=1 nodes={len(self.members)} ok={ok} "
+                f"missing={self.missing_nodes} recording={cards} no_card={self.no_card} error=-")
 
 
 class FakePort:

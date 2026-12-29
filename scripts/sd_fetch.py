@@ -10,6 +10,11 @@ r"""受信機（R1）の SD カードのセッションを PC に取り込む（
     uv run python scripts/sd_fetch.py import-dir <dir>  # カード読み取り器で開いた CSI フォルダから
     uv run python scripts/sd_fetch.py events [--clear]  # 受信機の NVS の出来事を PC に保存
 
+csi-node の詰めた形式（``S0003.csb``）は、取り込んだ後にシリアルと同じ CSV に戻す
+（``csikit.packed``）。グループの記録の名前は ``<日時>-<label>-<sid>-N01-S0003.csv``
+（sid = セッション番号、N01 = 機番号）。
+途中が壊れていたら読めた分を取り込み、``--delete`` でも SD からは消さない。
+
 取り込んだファイルは ``<out-dir>/<日時>-<label>-<セッション>.csv``
 （例 ``20261007-150000-sd-S0003.csv``）。日時はセッションの先頭の ``# capture start=``
 （受信機に TIME で時刻を教えてあれば書かれる）。分からなければ取り込んだ時刻を使い、警告を出す
@@ -37,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import itertools
 import os
 import re
 import shutil
@@ -49,7 +55,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-from csikit import io, meta, ports, rawzst
+from csikit import io, meta, packed, ports, rawzst
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PORT = "/dev/ttyACM0"  # R1（CH9102）
@@ -59,7 +65,7 @@ DEFAULT_META_DIR = ROOT / "data" / "meta"
 DEFAULT_DIAG_DIR = ROOT / "data" / "processed" / "sd-diag"  # NVS の出来事の写し（ADR 0006）
 DEFAULT_LABEL = "sd"
 LABEL_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,30}")
-SESSION_PATTERN = re.compile(r"S\d{4}\.csv")
+SESSION_PATTERN = re.compile(r"S\d{4}\.cs[vb]")
 FILE_LINE = re.compile(r"^# sd file name=(\S+) bytes=(\d+)")
 GET_START = re.compile(r"^# sd get name=(\S+) size=(\d+) offset=(\d+)")
 # 塊の見出しは行の途中にもありうる（前の塊のバイトが落ちて改行の前につながった場合）。search で探す
@@ -68,7 +74,9 @@ GET_ABORT = re.compile(r"# sd get abort name=(\S+) reason=(\S+)")
 GET_DONE = re.compile(r"^# sd get done name=(\S+) bytes=(\d+)")
 ERR_LINE = re.compile(r"^# err cmd=(\S+) reason=(\S+)")
 CAPTURE_START = re.compile(r"^# capture start=(\S+)")
-EVENTS_HEAD = re.compile(r"^# sdevents count=(\d+) total=(\d+)")
+MESH_SESSION = re.compile(r"^# mesh session sid=([0-9a-f]{8}) .*?\bnode=(\d+)")
+WHO_NODE = re.compile(r"^# who .*?\bnode=(\d+)")
+EVENTS_HEAD = re.compile(r"^# sdevents count=(\d+)(?: total=(\d+))?")
 EVENT_LINE = re.compile(r"^# sdevent ")
 EVENTS_CLEARED = re.compile(r"^# sdevents cleared")
 EVENTS_FILE_PREFIX = "sdevents-"
@@ -85,6 +93,7 @@ RESPONSE_TIMEOUT_SEC = 5.0  # 命令の応答を待つ時間
 RM_TIMEOUT_SEC = 120.0
 CHUNK_TIMEOUT_SEC = 3.0     # 1 塊を待つ時間
 MAX_RETRIES = 5             # CRC の不一致・途切れのときに送り直してもらう回数
+LIST_MAX_READS = 6          # 一覧を読む回数の上限（2 回続けて同じなら終わる）
 READ_TIMEOUT_SEC = 0.2
 # ポートを開いた直後に改行を送ってから、受信機の返事（ゴミの行への # err）を捨てるまで待つ時間 [sec]
 # （受信機は 10 ms ごとに命令を読む）
@@ -107,6 +116,7 @@ class Port(Protocol):
     def write(self, data: bytes) -> int | None: ...  # noqa: D102
     def readline(self) -> bytes: ...  # noqa: D102
     def read(self, size: int) -> bytes: ...  # noqa: D102
+    def reset_input_buffer(self) -> None: ...  # noqa: D102
 
 
 class FetchError(RuntimeError):
@@ -126,13 +136,20 @@ class SdFile:
     size: int
 
 
-def send_command(port: Port, command: str) -> None:
+def send_command(port: Port, command: str, keep_input: bool = False) -> None:
     """命令を 1 行送る.
+
+    送る前に、溜まった受信を捨てる。読まない間（取り込んだファイルの変換など）に
+    OS の受信バッファが満杯になると、後から来た応答の方が捨てられ、時間切れになる
+    （2026-12-29 に実機で確認）。
 
     Args:
         port: シリアルポート。
         command: 命令（改行なし）。
+        keep_input: True なら捨てない（転送の途中の返事）。
     """
+    if not keep_input:
+        port.reset_input_buffer()
     port.write((command + "\n").encode("ascii"))
 
 
@@ -280,7 +297,31 @@ def check_freed(m: re.Match[str]) -> str | None:
 
 
 def list_files(port: Port) -> list[SdFile]:
-    """SD のファイルの一覧を取る.
+    """SD のファイルの一覧を、2 回続けて同じになるまで読む.
+
+    一覧の行には検査値が無く、USB の転送で壊れた行は黙って漏れる
+    （2026-12-29 に実機で 25 回に 1 回）。
+
+    Args:
+        port: シリアルポート。
+
+    Returns:
+        ファイルの一覧（名前順）。
+
+    Raises:
+        FetchError: 応答がない・断られた・何度読んでも揃わない場合。
+    """
+    previous = _list_once(port)
+    for _ in range(LIST_MAX_READS - 1):
+        files = _list_once(port)
+        if files == previous:
+            return files
+        previous = files
+    raise FetchError(f"SD の一覧が {LIST_MAX_READS} 回読んでも揃いません（USB の接続を確認）")
+
+
+def _list_once(port: Port) -> list[SdFile]:
+    """SD のファイルの一覧を 1 回読む.
 
     Args:
         port: シリアルポート。
@@ -355,15 +396,15 @@ def fetch(port: Port, name: str, dest: Path, progress: Callable[[int, int], None
                     if not ok:
                         bad += 1
                         if bad > MAX_RETRIES:
-                            send_command(port, "Q")
+                            send_command(port, "Q", keep_input=True)
                             raise FetchError(
                                 f"同じ塊が {MAX_RETRIES} 回続けて壊れました（位置 {done}）")
-                        send_command(port, "R")
+                        send_command(port, "R", keep_input=True)
                         continue
                     out.write(data)
                     done += n
                     bad = 0
-                    send_command(port, "K")
+                    send_command(port, "K", keep_input=True)
                     if progress is not None:
                         progress(done, size)
                 read_until(port, GET_DONE, RESPONSE_TIMEOUT_SEC, clock)
@@ -448,20 +489,82 @@ def start_time_from_header(path: Path) -> datetime | None:
     Returns:
         時刻（タイムゾーンつき）。
     """
-    with path.open(encoding="ascii", errors="replace") as f:
-        for i, line in enumerate(f):
-            if i >= HEADER_SCAN_LINES:
-                break
-            if m := CAPTURE_START.match(line):
-                try:
-                    return datetime.fromisoformat(m.group(1))
-                except ValueError:
-                    return None
+    for line in header_lines(path):
+        if m := CAPTURE_START.match(line):
+            try:
+                return datetime.fromisoformat(m.group(1))
+            except ValueError:
+                return None
     return None
 
 
+def header_lines(path: Path) -> list[str]:
+    """ファイルの先頭の ``HEADER_SCAN_LINES`` 行（詰めた形式なら最初のブロックを戻したもの）.
+
+    詰めた形式として読めなければ空。
+    """
+    if path.suffix == packed.SUFFIX:
+        with path.open("rb") as raw:
+            head = raw.read(packed.BLOCK_MAX)
+        try:
+            return list(itertools.islice(packed.lines(head), HEADER_SCAN_LINES))
+        except ValueError:
+            return []
+    with path.open(encoding="ascii", errors="replace") as f:
+        return list(itertools.islice(f, HEADER_SCAN_LINES))
+
+
+def mesh_tag(path: Path) -> str:
+    """グループの記録なら、名前に入れる ``<sid>-N01-``（違えば空）.
+
+    Args:
+        path: 取り込んだファイル。
+
+    Returns:
+        名前の一部。
+    """
+    for line in header_lines(path):
+        if m := MESH_SESSION.match(line):
+            return f"{m.group(1)}-{node_tag(int(m.group(2)))}"
+    return ""
+
+
+def node_tag(node: int) -> str:
+    """名前に入れる機番号（``N01-``）."""
+    return f"N{node:02d}-"
+
+
+def expand(tmp: Path, session: str) -> bool:
+    """詰めた形式なら CSV に戻して置き換える（CSV ならそのまま）.
+
+    Args:
+        tmp: 取り込んだ（書きかけの）ファイル。
+        session: SD のファイル名。
+
+    Returns:
+        途中に失った所が無ければ True（最後が途中で切れているだけなら True）。
+
+    Raises:
+        ValueError: 詰めた形式として読めない。
+    """
+    if not session.endswith(packed.SUFFIX):
+        return True
+    csv = tmp.with_name(tmp.name + ".csv")
+    try:
+        st = packed.unpack_file(tmp, csv)
+        csv.replace(tmp)
+    finally:
+        csv.unlink(missing_ok=True)
+    if st.truncated:
+        print(f"注意: {session} は最後が途中で切れています（電源が切れた）。読めた所までを使います",
+              file=sys.stderr)
+    if st.damaged:
+        print(f"警告: {session} の途中に壊れた所があります: {st.line()}", file=sys.stderr)
+    return not st.damaged
+
+
 def output_path(out_dir: Path, label: str, session: str, start: datetime | None,
-                now: datetime) -> Path:
+                now: datetime, tag: str = "") -> Path:
     """取り込んだファイルの置き場所を決める（上書きしない）.
 
     Args:
@@ -470,9 +573,10 @@ def output_path(out_dir: Path, label: str, session: str, start: datetime | None,
         session: セッションのファイル名（S0003.csv）。
         start: セッションの開始時刻（分からなければ None）。
         now: 取り込んだ時刻（start が無いとき使う）。
+        tag: グループの記録の印（``mesh_tag`` の結果）。
 
     Returns:
-        ``<out_dir>/<日時>-<label>-<S0003>.csv``。
+        ``<out_dir>/<日時>-<label>-<tag><S0003>.csv``。
 
     Raises:
         ValueError: ラベルが不正な場合。
@@ -481,7 +585,7 @@ def output_path(out_dir: Path, label: str, session: str, start: datetime | None,
     if not LABEL_PATTERN.fullmatch(label):
         raise ValueError(f"ラベルは英数字・_・- で 1〜30 文字: {label!r}")
     stamp = (start.astimezone() if start else now).strftime(TIMESTAMP_FORMAT)
-    path = out_dir / f"{stamp}-{label}-{session.removesuffix('.csv')}.csv"
+    path = out_dir / f"{stamp}-{label}-{tag}{Path(session).stem}.csv"
     for existing in (path, path.with_name(path.name + ".zst")):
         if existing.exists():
             raise FileExistsError(f"既にあります（上書きしません）: {existing}")
@@ -489,7 +593,7 @@ def output_path(out_dir: Path, label: str, session: str, start: datetime | None,
 
 
 def already_imported(out_dir: Path, label: str, session: str,
-                     start: datetime | None = None) -> list[Path]:
+                     start: datetime | None = None, tag: str = "") -> list[Path]:
     """同じラベル・セッション番号（開始時刻が分かればそれも同じ）の取り込み済みのファイル.
 
     カードを空にするとセッションの番号は S0001 から振り直されるので、番号だけでは別の記録を
@@ -501,11 +605,13 @@ def already_imported(out_dir: Path, label: str, session: str,
         label: ラベル。
         session: セッションのファイル名。
         start: セッションの開始時刻（元のファイルの先頭から読めたとき。None なら番号だけで判定）。
+        tag: グループの記録の印（``mesh_tag``。sid が分からなければ ``*-N01-``）。別の機の同じ
+            番号と取り違えないため。
 
     Returns:
         見つかったファイル。
     """
-    stem = session.removesuffix(".csv")
+    stem = tag + Path(session).stem
     prefix = start.astimezone().strftime(TIMESTAMP_FORMAT) if start is not None else "*"
     return sorted(p for suffix in io.RAW_SUFFIXES
                   for p in out_dir.glob(f"{prefix}-{label}-{stem}{suffix}"))
@@ -538,7 +644,7 @@ def finish_import(tmp: Path, out_dir: Path, label: str, session: str, args: argp
         print(f"警告: {session} に開始時刻がありません（受信機が時刻を知らなかった）。"
               "取り込んだ時刻で名前を付けます。控えていれば --start で与えられます",
               file=sys.stderr)
-    path = output_path(out_dir, label, session, start, now)
+    path = output_path(out_dir, label, session, start, now, mesh_tag(tmp))
     tmp.replace(path)
     if not args.no_meta:
         try:
@@ -770,7 +876,13 @@ def get_files(port: Port, args: argparse.Namespace, now: datetime) -> int:
     files = {f.name: f for f in list_files(port)}
     names = list(args.names)
     if args.all:
-        names += [n for n in files if not already_imported(args.out_dir, args.label, n)]
+        tag = ""
+        if any(n.endswith(packed.SUFFIX) for n in files):  # 機ごとに同じ番号のファイルがある
+            send_command(port, "WHO")
+            m, _ = read_until(port, WHO_NODE, RESPONSE_TIMEOUT_SEC)
+            tag = f"*-{node_tag(int(m.group(1)))}"
+        names += [n for n in files if not already_imported(
+            args.out_dir, args.label, n, tag=tag if n.endswith(packed.SUFFIX) else "")]
     if not names:
         print("取り込むファイルがありません", file=sys.stderr)
         return 0
@@ -788,6 +900,7 @@ def get_files(port: Port, args: argparse.Namespace, now: datetime) -> int:
         t0 = time.monotonic()
         try:
             n = fetch(port, name, tmp, progress=_progress)
+            intact = expand(tmp, name)
             path = finish_import(tmp, args.out_dir, args.label, name, args, now)
         except (FetchError, OSError, ValueError) as e:
             tmp.unlink(missing_ok=True)
@@ -796,7 +909,9 @@ def get_files(port: Port, args: argparse.Namespace, now: datetime) -> int:
             continue
         dt = time.monotonic() - t0
         print(f"\n{name} → {path}（{n} バイト・{dt:.0f} 秒・{n / max(dt, 1e-6) / 1e3:.0f} KB/s）")
-        if args.delete:
+        if args.delete and not intact:
+            print(f"壊れた所があるので SD からは消しません: {name}", file=sys.stderr)
+        elif args.delete:
             warning = remove_file(port, name)
             print(f"SD から消しました: {name}")
             if warning:
@@ -828,7 +943,8 @@ def import_dir(args: argparse.Namespace, now: datetime) -> int:
         return 1
     # 元のファイルの先頭から開始時刻を読み、日時まで同じものだけを取り込み済みとする
     pending = [s for s in sources
-               if not already_imported(args.out_dir, args.label, s.name, start_time_from_header(s))]
+               if not already_imported(args.out_dir, args.label, s.name, start_time_from_header(s),
+                                       mesh_tag(s))]
     for src in sources:
         if src not in pending:
             print(f"飛ばす（取り込み済み）: {src.name}")
@@ -842,6 +958,7 @@ def import_dir(args: argparse.Namespace, now: datetime) -> int:
         tmp = args.out_dir / f".{args.label}-{src.name}{TMP_SUFFIX}"
         try:
             shutil.copyfile(src, tmp)
+            expand(tmp, src.name)
             path = finish_import(tmp, args.out_dir, args.label, src.name, args, now)
         except (OSError, ValueError) as e:
             tmp.unlink(missing_ok=True)
