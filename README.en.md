@@ -164,7 +164,8 @@ What is protected, what is not (passive sensing from the radio cannot be prevent
 | Windows | **Not tested on hardware** (tests and firmware build pass in CI) |
 | macOS | **Not tested on hardware** (tests and firmware build pass in CI) |
 | Packet loss (over the air) | Boards on either side of the PC, 1 minute per channel (2026-10-28): 1.06 % overall, 0.32 % on the default ch11, 0.08–2.81 % depending on the channel. No drops inside the receiver. Depends on how busy nearby Wi-Fi is ([log](docs/test-log/2026-10-28-packet-loss-60s-per-channel.md), Japanese). On ch11, lowering the transmit power from 19.5 to 0.75 dBm did not increase the loss (0.38–1.11 %, [log](docs/test-log/2026-10-28-tx-power-vs-loss-ch11.md), Japanese) |
-| SD card recording (receiver) | With the original research firmware, the CSI lines on the SD card matched the serial output in count, content and order ([ADR 0006](docs/decisions/0006-sd-card-logging.md), Japanese). **Not yet tested** with this kit's firmware |
+| SD card recording (receiver) | With the original research firmware, the CSI lines on the SD card matched the serial output in count, content and order ([ADR 0006](docs/decisions/0006-sd-card-logging.md), Japanese). With this kit's firmware, all 6,299 lines of a one-minute recording matched, and import over USB worked (2026-12-29, M5Stack Gray as receiver; [log](docs/test-log/2026-12-29-m5stack-gray-as-receiver.md), Japanese). Long recordings are **not yet tested** |
+| M5Stack Gray (discontinued) | One unit as the receiver, with the unmodified Basic `.bin`: about 100 Hz, no drops inside the receiver (2026-12-29, [log](docs/test-log/2026-12-29-m5stack-gray-as-receiver.md), Japanese). **Not yet tested** as the transmitter |
 | `csikit monitor / record` | On Linux hardware: shows and records at about 100 Hz without resetting the receiver (2026-10-28; with this kit's firmware, 3 missing sequence numbers in a 20 s recording) |
 | CI (Linux, Windows, macOS) | Tests and firmware builds pass (macOS on an Apple Silicon runner). Release tags run all three automatically; otherwise CI is started manually (Linux only or all three) |
 
@@ -186,7 +187,7 @@ Most documents other than this README are in Japanese.
 
 If you use this kit in a paper or presentation, state the following so that readers can obtain the same measurement setup.
 
-- **Pin the version.** `main` keeps changing, so give the release tag you used (e.g. `v0.1.0`) or the commit hash.
+- **Pin the version.** `main` keeps changing, so give the release tag you used (e.g. `v0.1.1`) or the commit hash.
   "Cite this repository" on the repository page (generated from [CITATION.cff](CITATION.cff)) gives BibTeX and APA forms
 - **State the firmware version on the boards.** `fw=` in the output of `uv run csikit doctor` (both the transmitter and the receiver). It may differ from the PC-side version.
   It is also filled into `firmware_rev` of the metadata draft that `csikit record` writes (the transmitter's version only when the transmitter was connected to the PC while recording)

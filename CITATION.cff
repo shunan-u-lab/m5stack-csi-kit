@@ -16,8 +16,8 @@ authors:
   - family-names: Yoshida
     given-names: Nobufumi
     affiliation: "Professional Graduate School of Information Science, Shunan University"
-version: "0.1.0"
-date-released: "2026-10-28"
+version: "0.1.1"
+date-released: "2026-12-29"
 repository-code: "https://github.com/shunan-u-lab/m5stack-csi-kit"
 license:
   - MIT
