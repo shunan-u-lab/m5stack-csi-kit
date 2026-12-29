@@ -205,14 +205,15 @@ def open_receiver(port: str, opener: ports.Opener = ports.open_no_reset
         raise MonitorError(f"{e}（他のアプリがポートを使っていないか確認）") from e
     ports.flush_partial_line(s)
     board = ports.ask_who(s, port, ports.RX_BAUD)
-    if board is None or board.role != "rx":
+    if board is None or not board.receives:
         s.close()
         found = "答えない" if board is None else f"{board.role} が答えた"
         raise MonitorError(f"{port} の受信機が確かめられません（{found}）。"
                            "uv run csikit doctor で確認")
     if board.paired is False:
         s.close()
-        raise MonitorError("受信機の組が未設定です。uv run csikit flash --pair-only で組ませる")
+        option = "--group --pair-only" if board.role == "node" else "--pair-only"
+        raise MonitorError(f"受信機の組が未設定です。uv run csikit flash {option} で組ませる")
     return s, board
 
 

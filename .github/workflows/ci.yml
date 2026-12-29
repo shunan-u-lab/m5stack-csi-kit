@@ -130,6 +130,8 @@ jobs:
         run: pio run -d firmware/csi-tx
       - name: 受信機のビルド
         run: pio run -d firmware/csi-rx
+      - name: 送受を兼ねる機のビルド（配る版と試験用）
+        run: pio run -d firmware/csi-node -e m5stack-basic -e m5stack-basic-test
       - name: 書き込み用の .bin
         if: matrix.os == 'ubuntu-latest'
         run: |

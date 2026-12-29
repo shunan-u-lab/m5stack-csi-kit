@@ -36,6 +36,7 @@ READ_TIMEOUT_SEC = 0.2  # 1 行を待つ時間 [sec]
 SETTLE_SEC = 0.2  # 開いてから、途中の行を捨てるまで待つ時間 [sec]
 WHO_TIMEOUT_SEC = 1.5  # WHO の応答を待つ時間 [sec]（送り直したら、そこから数え直す）
 # 起動の行（受信機・送信機）。読んだら、起動中に届いて答えてもらえなかった WHO を送り直す
+# （送受を兼ねる csi-node の見出しは受信機と同じ）
 BOOT_LINE_PREFIXES = ("# CSI receiver", "[tx] CSI transmitter")
 # 送り直す命令。先頭の改行で、起動中に入った化けた文字を 1 行として切り離す（無いと「?WHO」になる）
 WHO_RESEND = b"\nWHO\n"
@@ -81,12 +82,23 @@ class Board:
 
     port: str
     baud: int  # [bit/s]
-    role: str  # "tx"（送信機）か "rx"（受信機）
+    role: str  # "tx"（送信機）・"rx"（受信機）・"node"（送受を兼ねる csi-node）
     mac: str  # 12 桁の 16 進（小文字・区切りなし）
     peer_mac: str  # 組んだ相手の MAC（未設定なら 000000000000）
-    paired: bool | None  # None = 組の命令が無い古いファーム
+    paired: bool | None  # None = 組の命令が無い古いファーム。node ではグループに登録済みか
     fw: str  # ファームウェアの版（例: 1027-1a2b3c4）
     who: str  # 応答の行そのもの（点検の表示用）
+    gid: str = ""  # グループ番号（16 進 4 桁。node だけ・未登録なら 0000）
+    node: int = 0  # 機番号（node だけ。未登録なら 0）
+    nodes: int = 0  # 登録された機の数（node だけ）
+    boot: int = 0  # 起動回数（node だけ。登録のときの UNIX 秒から数える）
+    boots: int = 0  # 登録してから何回目の起動か（node だけ）
+    duty: str = ""  # tx・rx・both（node だけ）
+
+    @property
+    def receives(self) -> bool:
+        """CSI を出力する機か（受信機か、受信もする csi-node）."""
+        return self.role == "rx" or (self.role == "node" and self.duty in ("rx", "both"))
 
 
 def list_ports(lister: Callable[[], Sequence[Any]] | None = None) -> list[PortInfo]:
@@ -179,13 +191,20 @@ def parse_who(line: str, port: str = "", baud: int = 0) -> Board | None:
     kv = dict(_KV.findall(m.group("body")))
     role = kv.get("role")
     mac = kv.get("mac", "")
-    if role not in ("tx", "rx") or len(mac) != MAC_HEX_LEN:
+    if role not in ("tx", "rx", "node") or len(mac) != MAC_HEX_LEN:
         return None
     peer = kv.get("rx_mac" if role == "tx" else "tx_mac", "0" * MAC_HEX_LEN)
     paired_text = kv.get("paired")
     paired = None if paired_text is None else paired_text == "1"
     return Board(port=port, baud=baud, role=role, mac=mac.lower(), peer_mac=peer.lower(),
-                 paired=paired, fw=kv.get("fw", "unknown"), who=line.strip())
+                 paired=paired, fw=kv.get("fw", "unknown"), who=line.strip(),
+                 gid=kv.get("gid", ""), node=_int(kv.get("node")), nodes=_int(kv.get("nodes")),
+                 boot=_int(kv.get("boot")), boots=_int(kv.get("boots")), duty=kv.get("do", ""))
+
+
+def _int(text: str | None) -> int:
+    """10 進の数（無い・数でないなら 0）."""
+    return int(text) if text is not None and text.isdecimal() else 0
 
 
 def ask_who(port: SerialPort, port_name: str, baud: int,

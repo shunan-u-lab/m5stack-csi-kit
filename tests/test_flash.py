@@ -79,12 +79,12 @@ def test_make_removes_partial_output_on_failure(tmp_path: Path,
     """2 つ目で失敗したら、1 つ目も消して何も残さない."""
     core, _ = fake_build(tmp_path)
     fw = tmp_path / "fw"
-    for role in ("tx", "rx"):
+    for role in ("tx", "rx", "node"):
         build = fw / role / ".pio" / "build" / flash.BOARD
         build.mkdir(parents=True)
         for name in ("bootloader.bin", "partitions.bin", "firmware.bin"):
             (build / name).write_bytes(role.encode())
-    monkeypatch.setattr(md, "FIRMWARE_DIRS", {"tx": fw / "tx", "rx": fw / "rx"})
+    monkeypatch.setattr(md, "FIRMWARE_DIRS", {r: fw / r for r in ("tx", "rx", "node")})
     out_dir = tmp_path / "out"
 
     def run(cmd: Sequence[str], cwd: Path | None) -> int:
@@ -104,8 +104,8 @@ def test_make_removes_partial_output_on_failure(tmp_path: Path,
 
     made = md.make(out_dir, core, "esptool", ok)
     assert [p.name for p in made] == ["csi-tx-m5stack-basic.bin", "csi-rx-m5stack-basic.bin",
-                                      "SHA256SUMS"]
-    assert made[2].read_text(encoding="utf-8").count("  csi-") == 2
+                                      "csi-node-m5stack-basic.bin", "SHA256SUMS"]
+    assert made[3].read_text(encoding="utf-8").count("  csi-") == 3
 
 
 def test_parts_missing_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

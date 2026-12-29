@@ -15,6 +15,7 @@ _HEX12 = re.compile(r"^[0-9a-fA-F]{12}$")
 _HEX32 = re.compile(r"^[0-9a-fA-F]{32}$")
 _CH = re.compile(r"^CH (\d+)$")
 _TXPS = re.compile(r"^TXPS (\S+)$")
+_GROUPSET = re.compile(r"^GROUPSET ([0-9a-f]{4}) (\d+) (\d+) (\S+) (\d+) ([0-9a-f]{32})$")
 TX_POWER_STEP_DBM = 0.25  # 送信出力の段 [dBm]（実物は指定より低い段に丸める）
 BOOT_NOISE = b"\xff"  # 起動の後に受け口に残る化けた 1 文字（2026-10-29 の実機: # err cmd=?WHO）
 
@@ -38,6 +39,13 @@ class FakeDevice:
     # 受け口に化けた 1 文字を残す）
     boots: int = 0
     received: list[str] = field(default_factory=list)
+    # role="node"（csi-node）だけが使う
+    gid: str = "0000"
+    node: int = 0
+    members: dict[int, str] = field(default_factory=dict)
+    boot: int = 0
+    duty: str = "both"
+    missing_nodes: str = "-"  # 電波で見えない機番号（MSTAT・CH の missing=）
 
     @property
     def baud(self) -> int:
@@ -46,12 +54,20 @@ class FakeDevice:
 
     @property
     def paired(self) -> bool:
-        """組が設定済みか."""
+        """組が設定済みか（node ならグループに登録済みか）."""
+        if self.role == "node":
+            return self.key is not None and self.node > 0
         return self.key is not None and self.peer != ZERO_MAC
 
     def who(self) -> str:
         """WHO の応答の行."""
         auth = "on" if self.paired else "off_no_key"
+        if self.role == "node":
+            return (f"# who role=node mac={self.mac} channel={self.channel} format=3 "
+                    f"tx_mac={self.peer} auth={auth} tx_power_dbm=19.50 fw={self.fw} "
+                    f"paired={int(self.paired)} gid={self.gid} node={self.node} "
+                    f"nodes={len(self.members)} roster=1 boot={self.boot} boots=1 do={self.duty} "
+                    "reason=-")
         if self.role == "tx":
             line = (f"[tx] who role=tx mac={self.mac} channel=11 auth={auth} "
                     f"tx_power_dbm=19.50 fw={self.fw}")
@@ -75,6 +91,8 @@ class FakeDevice:
             return []
         if line == "WHO":
             return [self.who()] if self.answers_who else []
+        if self.role == "node":
+            return self.handle_node(line)
         m = _PAIRSET.match(line)
         if m and self.has_pair_command:
             if self.refuse_pairset:
@@ -107,6 +125,46 @@ class FakeDevice:
             self.tx_power_dbm = (want // TX_POWER_STEP_DBM) * TX_POWER_STEP_DBM - TX_POWER_STEP_DBM
             return [f"# ack cmd=TXPS want_dbm={want:.2f} dbm={self.tx_power_dbm:.2f} attempts=1"]
         return [f"{prefix} err cmd={line} reason=unknown"]  # 実物と同じく行をそのまま返す
+
+    def handle_node(self, line: str) -> list[str]:
+        """csi-node の命令に応答する（知らない命令は名前だけを返す。鍵の断片を返さない）."""
+        name = line.split()[0]
+        if m := _GROUPSET.match(line):
+            if self.refuse_pairset:
+                return [f"# err cmd=GROUPSET reason={self.refuse_pairset}"]
+            members = {int(n): mac for n, mac in
+                       (item.split("=") for item in m.group(4).split(","))}
+            if members.get(int(m.group(2))) != self.mac:
+                return ["# err cmd=GROUPSET reason=not_me"]
+            if m.group(1) == self.gid and int(m.group(5)) <= self.boot:
+                return ["# err cmd=GROUPSET reason=boot_not_newer"]
+            self.gid, self.node, self.members = m.group(1), int(m.group(2)), members
+            self.boot, self.key = int(m.group(5)) + 1, m.group(6)
+            return ["# ack cmd=GROUPSET restarting"]
+        if line == "GROUPCLEAR":
+            self.gid, self.node, self.members, self.key, self.boot = "0000", 0, {}, None, 0
+            return ["# ack cmd=GROUPCLEAR restarting"]
+        if not self.paired:
+            return [f"# err cmd={name} reason=no_key"]
+        gone = [] if self.missing_nodes == "-" else [int(n) for n in self.missing_nodes.split(",")]
+        if line == "MSTAT":
+            rows = [f"# mstat node={n} state={'never' if n in gone else 'ok'} "
+                    f"heard_ms={-1 if n in gone else 120} frames={0 if n in gone else 990} "
+                    f"missing={0 if n in gone else 10} restarts=0 boot={self.boot} rssi_dbm=-40"
+                    for n in self.members if n != self.node]
+            return [*rows, f"# ack cmd=MSTAT node={self.node} nodes={len(self.members)} "
+                           f"channel={self.channel} missing={self.missing_nodes}"]
+        if m := _CH.match(line):
+            if gone:
+                return [f"# err cmd=CH reason=no_ack channel={m.group(1)} "
+                        f"missing={self.missing_nodes} attempts=5 stay={self.channel}"]
+            self.channel = int(m.group(1))
+            return [f"# ack cmd=CH channel={self.channel} nodes={len(self.members)} attempts=1 "
+                    "verify_ms=20"]
+        if name == "ROLE":
+            self.duty = line.split()[1].lower()
+            return [f"# ack cmd=ROLE do={self.duty}"]
+        return [f"# err cmd={name if name.isupper() else '?'} reason=unknown"]
 
 
 class FakePort:

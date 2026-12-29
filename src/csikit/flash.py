@@ -21,7 +21,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIST_DIR = REPO_ROOT / "out" / "firmware"  # まとめた .bin の置き場（git 管理外）
 BOARD = "m5stack-basic"  # platformio.ini の env 名
-IMAGE_NAMES = {"tx": f"csi-tx-{BOARD}.bin", "rx": f"csi-rx-{BOARD}.bin"}
+IMAGE_NAMES = {"tx": f"csi-tx-{BOARD}.bin", "rx": f"csi-rx-{BOARD}.bin",
+               "node": f"csi-node-{BOARD}.bin"}  # node = 送受を兼ねる（グループ用）
 FLASH_BAUD = 460800  # 書き込みの速さ [bit/s]（platformio.ini の upload_speed と同じ）
 CHIP = "esp32"
 IMAGE_OFFSET = "0x0"  # まとめた .bin を書く位置
@@ -33,7 +34,7 @@ class FlashError(RuntimeError):
 
 
 def default_image(role: str, dist_dir: Path = DIST_DIR) -> Path:
-    """役割（tx/rx）の .bin の既定の置き場所."""
+    """役割（tx/rx/node）の .bin の既定の置き場所."""
     return dist_dir / IMAGE_NAMES[role]
 
 

@@ -10,6 +10,9 @@
 4. M5Stack Basic: 各ポートに ``WHO`` を送り（リセットしない）、送信機・受信機が 1 台ずつ答えるか
 5. 組: 両方が ``paired=1`` で、互いの MAC を相手として持っているか
 
+送受を兼ねる csi-node（docs/decisions/0010）が 1 台でもつながっていれば、4・5 の代わりに
+グループ（登録・番号・機番号・版）を見る。
+
 失敗時の挙動: 点検そのものは例外で止めない。項目ごとに OK / NG / 情報 を返し、
 NG には直し方を付ける。
 """
@@ -74,6 +77,13 @@ class Env:
 def mac_text(mac: str) -> str:
     """12 桁の MAC を ``aa:bb:…`` の形にする."""
     return ":".join(mac[i:i + 2] for i in range(0, len(mac), 2))
+
+
+def board_name(board: ports.Board) -> str:
+    """表示に使う名前（送信機（T1）・受信機（R1）・機 N1 など）."""
+    if board.role == "node":
+        return f"機 N{board.node}" if board.node else "機（未登録）"
+    return "送信機（T1）" if board.role == "tx" else "受信機（R1）"
 
 
 def check_tools(env: Env) -> list[Check]:
@@ -173,8 +183,10 @@ def check_boards(env: Env, infos: Sequence[ports.PortInfo]
                              "このキットのファームが入っていない。uv run csikit flash で書き込む"))
             continue
         boards.append(board)
-        name = "送信機（T1）" if board.role == "tx" else "受信機（R1）"
+        name = board_name(board)
         out.append(Check(Level.OK, name, f"{p.device}  mac={mac_text(board.mac)}  fw={board.fw}"))
+    if any(b.role == "node" for b in boards):
+        return out, boards  # グループの点検（check_group）に任せる
     for role, name in (("tx", "送信機（T1）"), ("rx", "受信機（R1）")):
         n = sum(b.role == role for b in boards)
         if n == 0:
@@ -209,6 +221,37 @@ def check_pair(boards: Sequence[ports.Board]) -> list[Check]:
     return out
 
 
+def check_group(boards: Sequence[ports.Board]) -> list[Check]:
+    """グループの状態（csi-node がつながっているときだけ）."""
+    nodes = [b for b in boards if b.role == "node"]
+    if not nodes:
+        return []
+    redo = "全機をつないで uv run csikit flash --group --pair-only で登録し直す"
+    out = []
+    old = [b.port for b in boards if b.role != "node"]
+    if old:
+        out.append(Check(Level.NG, "グループ",
+                         f"1 対 1 のファームが混ざっている（{', '.join(old)}）",
+                         "混ぜて使えない。uv run csikit flash --group で書き込むか、外す"))
+    ungrouped = [b.port for b in nodes if not b.paired]
+    if ungrouped:
+        out.append(Check(Level.NG, "グループ", f"未登録（{', '.join(ungrouped)}）", redo))
+    joined = [b for b in nodes if b.paired]
+    if len({b.gid for b in joined}) > 1:
+        out.append(Check(Level.NG, "グループ", "別々のグループの基板が混ざっている",
+                         "使わない方を外すか、uv run csikit flash --group --pair-only --new-key"))
+    elif len({b.node for b in joined}) < len(joined):
+        out.append(Check(Level.NG, "グループ", "機番号が重なっている", redo))
+    elif joined and not old and not ungrouped:
+        out.append(Check(Level.OK, "グループ",
+                         f"番号 {joined[0].gid}・登録 {joined[0].nodes} 台のうち {len(joined)} 台が"
+                         " USB にいる（電波で見えるかは csikit mesh status）"))
+    if len({b.fw for b in nodes}) > 1:
+        versions = "・".join(f"N{b.node} {b.fw}" for b in nodes)
+        out.append(Check(Level.INFO, "版", f"{versions} で違う（揃えたほうがよい）"))
+    return out
+
+
 def run(env: Env | None = None) -> list[Check]:
     """全項目を点検する."""
     env = env or Env()
@@ -216,7 +259,7 @@ def run(env: Env | None = None) -> list[Check]:
     port_checks, candidates = check_ports(env)
     checks += port_checks
     board_checks, boards = check_boards(env, candidates)
-    return checks + board_checks + check_pair(boards)
+    return checks + board_checks + (check_group(boards) or check_pair(boards))
 
 
 def report(checks: Sequence[Check]) -> str:

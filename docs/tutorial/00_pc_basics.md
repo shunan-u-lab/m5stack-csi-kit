@@ -228,12 +228,14 @@ GitHub は、プログラムを置いておく**共有のクラウドフォル�
 git を使う場合（Windows は先に git を入れます: `winget install --id Git.Git -e`、または https://git-scm.com から）:
 
 ```sh
-git clone https://github.com/shunan-u-lab/m5stack-csi-kit.git
+git clone --branch v0.1.1 https://github.com/shunan-u-lab/m5stack-csi-kit.git
 cd m5stack-csi-kit
 uv sync
 uv tool install esptool
 uv run csikit doctor
 ```
+
+取るときに `detached HEAD` という英語の説明が出ますが、版を指定したときの正常な表示です。
 
 1 行ずつ打って、それぞれの返事が終わってから次を打ちます。最後の `doctor` は、キットの準備がどこまでできているかを点検し、
 足りないものと直し方を表示します。M5Stack Basic をまだつないでいなければ「USB のポートが見えない」と出ますが、それで正常です。
