@@ -140,9 +140,11 @@ def test_mesh_status_and_duty(tmp_path: Path) -> None:
     st = mesh.status(done[0], opener, clock, clock.sleep)
     assert st.complete and [p.node for p in st.peers] == [2, 3]
     assert st.peers[0].loss_ratio == pytest.approx(0.01)
+    assert (st.tx_power_dbm, st.peers[0].tx_power_dbm) == (17.75, 19.5)
     devices["p0"].missing_nodes = "3"
     st = mesh.status(done[0], opener, clock, clock.sleep)
     assert not st.complete and st.peers[1].state == "never"
+    assert st.peers[1].tx_power_dbm is None
     assert mesh.set_duty(done[1], "tx", opener, clock, clock.sleep).ok
     assert not boards_of(devices)[1].receives and boards_of(devices)[0].receives
 
@@ -207,7 +209,8 @@ def test_cli_mesh_and_channel(wired: dict[str, FakeDevice],
                               capsys: pytest.CaptureFixture[str]) -> None:
     """Mesh status・mesh role・channel が、つないだ 1 台を通して効く."""
     assert cli.main(["mesh", "status"]) == 0
-    assert "3/3 台" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "3/3 台" in out and "出力 19.5 dBm" in out
     assert cli.main(["channel", "6"]) == 0
     assert "全 3 台が了解" in capsys.readouterr().out
     wired["p0"].missing_nodes = "2"

@@ -41,6 +41,11 @@ struct Node {
   int64_t local(int64_t t) const { return (int64_t)((t - boot) * (1.0 + ppm * 1e-6)); }
   bool on(int64_t t) const { return t >= boot && !(t >= away_from && t < away_to); }
 };
+// 環境変数 SIM_CUT_MS から SIM_JOIN_MS まで、1 番と 2 番の間だけ届かない
+static int64_t cut_from = INT64_MAX, cut_to = INT64_MAX;
+static bool cut(int i, int k, int64_t t) {
+  return i + k == 1 && t >= cut_from && t < cut_to;
+}
 static int noise(int max) { return rand() % (max + 1); }
 static void count(Node &n, Event e) { n.events[(int)e]++; }
 
@@ -66,6 +71,8 @@ int main(int argc, char **argv) {
   const int n = (argc - 4) / 4;
   static Node v[8];
   static int64_t reboot[8];
+  if (getenv("SIM_CUT_MS")) cut_from = atoll(getenv("SIM_CUT_MS")) * 1000;
+  if (getenv("SIM_JOIN_MS")) cut_to = atoll(getenv("SIM_JOIN_MS")) * 1000;
   srand(getenv("SIM_SEED") ? atoi(getenv("SIM_SEED")) : 7);
   for (int i = 0; i < n; i++) {
     char **a = argv + 4 + 4 * i;
@@ -99,16 +106,22 @@ int main(int argc, char **argv) {
         const Beacon b = a.c.beacon(a.local(t), a.rec);
         const int64_t at = t + 300 + noise(4000);
         for (int k = 0; k < n; k++) {
-          if (k != i && v[k].on(t)) count(v[k], v[k].c.hello(i + 1, b, v[k].local(at), v[k].rec));
+          if (k != i && v[k].on(t) && !cut(i, k, t)) {
+            count(v[k], v[k].c.hello(i + 1, b, v[k].local(at), v[k].rec));
+          }
         }
       }
       if (ms % 10 == 3 * i && a.c.ready()) {  // CSI 用の電波。送り終えの検知はたまに大きく遅れる
         const int64_t air = t + noise(900);
         for (int k = 0; k < n; k++) {
           Node &b = v[k];
-          if (k == i || !b.on(t) || rand() % 100 < 5) { b.have[i] = false; continue; }
+          if (k == i || !b.on(t) || cut(i, k, t) || rand() % 100 < 5) {
+            b.have[i] = false;
+            continue;
+          }
           if (b.have[i] && a.done >= 0) {
-            b.c.sample(i + 1, a.c.clock(), a.c.shown_hop(), a.done, b.got[i]);
+            b.c.sample(i + 1, a.c.clock(), a.c.shown_hop(), a.done,
+                       b.got[i]);
           }
           b.got[i] = b.local(air);
           b.have[i] = true;
@@ -190,6 +203,25 @@ def test_returning_node_does_not_disturb_the_others(sim: Path) -> None:
         assert out[0] != "split" and out[1] == "1"
         worst.append(int(out[0]))
     assert max(worst) < GOAL_US, sorted(worst)[-5:]
+
+
+@pytest.mark.parametrize(("sec", "extra", "reboot"), [
+    (660, {}, 0), (200, {"SIM_JOIN_MS": "90000"}, 0), (200, {}, 100_000)])
+def test_reference_heard_only_through_another_node(sim: Path, sec: int, extra: dict[str, str],
+                                                   reboot: int) -> None:
+    """基準の機が届かなくなっても、届く機を経て合わせ続ける（実機で持ち出したとき、自分が基準になった）.
+
+    途中で直接届くようになっても、基準の機が再起動しても、時計は 1 つで基準は 1 台。
+    """
+    for k in range(20):
+        nodes = ((1, 0, 0, reboot), (4000, 0, 0, 0), (8000, 0, 0, 0))
+        args = [str(x) for x in (sec, 30, 1, *(v for n in nodes for v in n))]
+        out = subprocess.run([str(sim), *args], check=True, capture_output=True, encoding="utf-8",
+                             env={**os.environ, "SIM_SEED": str(k), "SIM_CUT_MS": "60000", **extra},
+                             timeout=BUILD_TIMEOUT_SEC).stdout.split()
+        assert out[0] != "split" and int(out[0]) < GOAL_US and out[1] == "1", (k, out)
+        if reboot == 0:
+            assert all(x == "0:0" for x in out[4:]), (k, out)
 
 
 def test_reference_out_of_range_for_ten_seconds(sim: Path) -> None:

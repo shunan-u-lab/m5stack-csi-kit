@@ -18,6 +18,9 @@ constexpr uint8_t MAX_HOP = 4;              // 基準の機から何台を経て
 constexpr int64_t LISTEN_US = 2500000;      // 起動してから、自分の時計を始めるまで聞く時間 [us]
 constexpr int64_t LOST_US = 3000000;        // 合図がこれだけ途絶えたら、元にしている機を見失った [us]
 constexpr int64_t SAME_AGE_US = 5000000;    // 始まりの差がこれ以内なら、同時に始まったとみなす [us]
+constexpr int64_t REF_LOST_US = 6000000;    // 基準の機の消息がこれより古い機には合わせない [us]（中継のたびに最大約 1 秒古くなる）
+constexpr int64_t AGE_UNIT_US = 100000;     // 消息の古さを合図で伝える単位 [us]
+constexpr uint8_t REF_NONE = 255;           // 基準の機を知らない
 constexpr int64_t STEP_US = 20000;          // 合図とこれ以上ずれていたら合わせ直す・電波の値を使わない [us]
 constexpr uint8_t STEP_COUNT = 2;           // 合わせ直すまでに、続けてずれる回数（1 回だけの遅れでは動かさない）
 constexpr int64_t ROUND_US = 10000;         // 一巡の長さ [us]（100 Hz。全機が 1 発ずつ送る）
@@ -31,6 +34,8 @@ constexpr size_t WINDOW = 33;               // 1 回の補正に使う電波の�
 struct Beacon {        // 合図で伝える時計
   uint32_t clock = 0;  // 時計の番号（0 = まだ無い）。下の 8 bit は、始めた機の番号
   uint8_t hop = HOP_NONE;  // 基準の機なら 0
+  uint8_t ref = REF_NONE;  // 基準の機の番号
+  uint8_t ref_age = 255;   // 基準の機の消息の古さ [AGE_UNIT_US]
   bool rec = false;    // 記録中か
   int64_t mesh_us = 0;
 };
@@ -118,6 +123,9 @@ class MeshClock {
     Beacon b;
     b.clock = clock_;
     b.hop = shown_hop();
+    b.ref = ref_;
+    const int64_t age = hop_ == 0 ? 0 : (now - ref_at_) / AGE_UNIT_US;
+    b.ref_age = age < 0 ? 0 : age > 255 ? 255 : static_cast<uint8_t>(age);
     b.rec = rec;
     b.mesh_us = mesh(now);
     return b;
@@ -126,7 +134,7 @@ class MeshClock {
   // 署名を確かめた合図を受けた
   Event hello(uint8_t node, const Beacon &b, int64_t now, bool rec) {
     if (node == 0 || node > MAX_NODES || node == node_) return Event::NONE;
-    if (b.clock == 0 || b.clock != clock_) seen_[node - 1] = false;
+    if (b.clock == 0 || b.clock != clock_) seen_[node - 1] = usable_[node - 1] = false;
     if (b.clock == 0) {  // 起動したばかりの機。元にしていた機なら、待たずに次を探す
       if (node == source_) lose_source();
       return Event::NONE;
@@ -141,12 +149,19 @@ class MeshClock {
     }
     heard_[node - 1] = now;
     seen_[node - 1] = b.hop != MAX_HOP;  // 合わせ終えていない機には、基準を引き継がせない
-    if (b.hop >= MAX_HOP) {
+    // 合わせてよい相手か。基準の消息が古い機（基準が止まった後、互いに合わせ合うのを防ぐ）と、
+    // この機を基準にしている機には合わせない
+    const int64_t ref_at = now - b.ref_age * AGE_UNIT_US;
+    const bool usable = b.hop < MAX_HOP && b.ref != node_ && b.ref_age * AGE_UNIT_US < REF_LOST_US;
+    usable_[node - 1] = usable;
+    if (!usable) {
       if (node == source_) lose_source();
       return Event::NONE;
     }
     if (node == source_) {
       hop_ = b.hop + 1;
+      ref_ = b.ref;
+      ref_at_ = ref_at;
       source_at_ = now;
       const int64_t diff = b.mesh_us - mesh(now);
       if (diff < STEP_US && diff > -STEP_US) {
@@ -156,13 +171,14 @@ class MeshClock {
       if (++off_count_ < STEP_COUNT) return Event::NONE;
       return follow(node, b, now, Event::STEP);
     }
-    // 基準の機が 2 台いれば番号の小さい方。基準により近い機が見つかれば乗り換える
-    const bool closer = hop_ == 0 ? b.hop == 0 && node < node_ : b.hop + 1 < hop_;
-    if (closer) {
+    // 基準の機が 2 台いれば番号の小さい方（間に別の機がいてもよい）。同じ基準なら、より近い機に乗り換える
+    if (b.ref < ref_ || (b.ref == ref_ && b.hop + 1 < hop_)) {
       const int64_t diff = b.mesh_us - mesh(now);
       if (diff >= STEP_US || diff <= -STEP_US) return follow(node, b, now, Event::STEP);
       source_ = node;
       hop_ = b.hop + 1;
+      ref_ = b.ref;
+      ref_at_ = ref_at;
       source_at_ = now;
       count_ = 0;
       off_count_ = 0;
@@ -196,18 +212,24 @@ class MeshClock {
       clock_ = (random << 8) | node_;
       offset_ = -now;
       hop_ = 0;
+      ref_ = node_;
       return Event::START;
     }
     if (hop_ == 0) return Event::NONE;
     if (source_ != 0) {
-      if (now - source_at_ < LOST_US) return Event::NONE;
+      if (now - source_at_ < LOST_US && now - ref_at_ < REF_LOST_US) return Event::NONE;
       lose_source();
+    }
+    // 基準の消息を知る機が届いているなら、次の合図でその機に合わせる（hello）
+    for (uint8_t n = 1; n <= MAX_NODES; n++) {
+      if (usable_[n - 1] && now - heard_[n - 1] < LOST_US) return Event::NONE;
     }
     // 元にする機がいない: 同じ時計の機のうち自分の番号が最も小さければ、今の値のまま引き継ぐ
     for (uint8_t n = 1; n < node_; n++) {
       if (seen_[n - 1] && now - heard_[n - 1] < LOST_US) return Event::NONE;
     }
     hop_ = 0;
+    ref_ = node_;
     return Event::TAKEOVER;
   }
 
@@ -215,6 +237,7 @@ class MeshClock {
   void lose_source() {
     source_ = 0;
     hop_ = HOP_NONE;
+    ref_ = REF_NONE;
     count_ = 0;
   }
 
@@ -222,14 +245,17 @@ class MeshClock {
     if (b.hop >= MAX_HOP) return Event::NONE;
     if (b.clock != clock_) {
       for (bool &s : seen_) s = false;
+      for (bool &u : usable_) u = false;
     }
     clock_ = b.clock;
     offset_ = b.mesh_us - now;
     hop_ = b.hop + 1;
+    ref_ = b.ref;
+    ref_at_ = now - b.ref_age * AGE_UNIT_US;
     source_ = node;
     source_at_ = now;
     heard_[node - 1] = now;
-    seen_[node - 1] = true;
+    seen_[node - 1] = usable_[node - 1] = true;
     count_ = 0;
     off_count_ = 0;
     windows_ = 0;
@@ -243,6 +269,9 @@ class MeshClock {
   int64_t other_at_ = 0;  // どれかの時計の合図を最後に聞いた時刻 [us]
   bool other_ = false;
   bool seen_[MAX_NODES] = {};
+  bool usable_[MAX_NODES] = {};  // 合わせてよい相手か（最後の合図で判断）
+  int64_t ref_at_ = 0;           // 基準の機が生きていたと分かっている、最も新しい時刻 [us]
+  uint8_t ref_ = REF_NONE;
   int32_t diff_[WINDOW] = {};
   size_t count_ = 0;
   uint32_t clock_ = 0;

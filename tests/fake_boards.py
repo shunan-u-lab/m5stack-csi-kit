@@ -153,11 +153,13 @@ class FakeDevice:
         if line == "MSTAT":
             rows = [f"# mstat node={n} state={'never' if n in gone else 'ok'} "
                     f"heard_ms={-1 if n in gone else 120} frames={0 if n in gone else 990} "
-                    f"missing={0 if n in gone else 10} restarts=0 boot={self.boot} rssi_dbm=-40"
+                    f"missing={0 if n in gone else 10} restarts=0 boot={self.boot} rssi_dbm=-40 "
+                    f"tx_power_dbm={0 if n in gone else 19.5:.2f}"
                     for n in self.members if n != self.node]
             return [*rows, f"# ack cmd=MSTAT node={self.node} nodes={len(self.members)} "
                            f"channel={self.channel} missing={self.missing_nodes} "
-                           f"rec={int(self.recording)} sid=7f3a91c2 sd=ready now=-"]
+                           f"rec={int(self.recording)} sid=7f3a91c2 sd=ready now=- "
+                           "tx_power_dbm=17.75"]
         if m := _CH.match(line):
             if gone:
                 return [f"# err cmd=CH reason=no_ack channel={m.group(1)} "
