@@ -21,18 +21,19 @@ from typing import Any
 
 SUFFIX = ".csb"
 MAGIC = b"CSIB"
-VERSION = 1
+VERSIONS = (1, 2)  # 2 は行に一巡の番号（round）がある
 CRC_INIT = 0xFFFF
 CRC_LEN = 2  # [byte]
 # magic・版・受けた機・中身の長さ・sid・boot・通し番号・電波の設定 7 つ・予備・行数・検査値
 _HEADER = struct.Struct("<4sBBHIII7BBHH")
-# 種類・送った機・RSSI・雑音・印・rx_us・送った機の boot・連番・CSI・検査値
-_ROW = struct.Struct("<BBbbBIII128sH")
+# 種類・送った機・RSSI・雑音・印・rx_us・送った機の boot・連番・（版 2: 一巡の番号）・CSI・検査値
+_ROWS = {1: struct.Struct("<BBbbBIII128sH"), 2: struct.Struct("<BBbbBIIII128sH")}
 _TEXT_HEAD = struct.Struct("<BH")
 REC_ROW = 1
 REC_TEXT = 2
 FLAG_FIRST_WORD_INVALID = 1
 FLAG_SEQ_KNOWN = 2
+FLAG_ROUND_KNOWN = 4
 BLOCK_MAX = 4096  # [byte]
 UNKNOWN_MAC = "02000000ff"  # 機の一覧が読めないときの仮の MAC の先頭（後ろに機番号を付ける）
 _TX_LINE = re.compile(r"^# tx id=(\d+) mac=([0-9a-f]{12})")
@@ -72,6 +73,7 @@ class _Block:
     boot: int
     number: int
     radio: tuple[int, ...]
+    version: int
 
 
 def crc16(data: bytes) -> int:
@@ -85,17 +87,21 @@ def _parse_header(data: bytes, pos: int) -> _Block | None:
     if len(raw) < _HEADER.size or raw[:4] != MAGIC:
         return None
     f = _HEADER.unpack(raw)
-    if f[-1] != crc16(raw[:-CRC_LEN]) or f[1] != VERSION or f[3] > BLOCK_MAX - _HEADER.size:
+    if f[-1] != crc16(raw[:-CRC_LEN]) or f[1] not in VERSIONS or f[3] > BLOCK_MAX - _HEADER.size:
         return None
     return _Block(start=pos + _HEADER.size, length=f[3], sid=f[4], boot=f[5], number=f[6],
-                  radio=f[7:14])
+                  radio=f[7:14], version=f[1])
 
 
 def _format_row(fields: tuple[Any, ...], radio: tuple[int, ...], mac: str) -> str:
     """CSI の 1 行を、シリアルと同じ文字にする."""
-    _, _, rssi, noise, flags, rx_us, _, seq, csi, _ = fields
+    _, _, rssi, noise, flags, rx_us, boot, seq, *turn, csi, _ = fields
+    known = bool(flags & FLAG_SEQ_KNOWN)
+    # 版 1 には一巡の番号が無いので、もとのとおり format=3 の行にする
+    extra = "" if not turn else (f"{boot if known else -1},"
+                                 f"{turn[0] if flags & FLAG_ROUND_KNOWN else -1},")
     channel, secondary, sig_mode, mcs, cwb, stbc, sgi = radio
-    body = (f"CSI,{rx_us},{mac},{seq if flags & FLAG_SEQ_KNOWN else -1},{rssi},{noise},{channel},"
+    body = (f"CSI,{rx_us},{mac},{seq if known else -1},{extra}{rssi},{noise},{channel},"
             f"{secondary},{sig_mode},{mcs},{cwb},{stbc},{sgi},{flags & FLAG_FIRST_WORD_INVALID},"
             f"htltf,{len(csi)},{csi.hex()}")
     return f"{body}*{zlib.crc32(body.encode('ascii')):08x}"
@@ -150,14 +156,15 @@ def _records(data: bytes, block: _Block, end: int, macs: dict[int, str],
              st: Stats) -> Generator[str, None, bool]:
     """1 ブロックの中の行を返す。最後まで読めたら True（読めなければ残りを捨てて False）."""
     pos = block.start
+    row = _ROWS[block.version]
     while pos < end:
         kind = data[pos]
         if kind == REC_ROW:
-            raw = data[pos:min(pos + _ROW.size, end)]
-            if len(raw) < _ROW.size:
+            raw = data[pos:min(pos + row.size, end)]
+            if len(raw) < row.size:
                 return False
-            pos += _ROW.size
-            fields = _ROW.unpack(raw)
+            pos += row.size
+            fields = row.unpack(raw)
             if fields[-1] != crc16(raw[:-CRC_LEN]):
                 st.bad_rows += 1
                 continue

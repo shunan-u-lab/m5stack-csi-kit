@@ -55,7 +55,8 @@ BIN_US = 10 * US_PER_SEC  # 時計のずれを求める 1 点の幅 [us]
 MIN_COMMON = 20  # 時計合わせに要る共通の電波の数
 OUTLIER_US = 200.0  # ずれの線からこれ以上離れた組は使わない [us]
 SLOPE_KNOTS = 6  # 端の外へ延ばすときの傾きに使う点の数
-PARQUET_SCHEMA = "1"  # 表の形の版
+PARQUET_SCHEMA = "2"  # 表の形の版（2 = round の列がある）
+PARQUET_READABLE = ("1", PARQUET_SCHEMA)
 CHUNK_ROWS = 65_536  # 表を書くときの 1 回分の行数
 WRAP = 2**32  # rx_us の一周 [us]
 _KV = re.compile(r"(\w+)=(\S+)")
@@ -123,6 +124,7 @@ class NodeLog:
     tx: I64 = field(default_factory=lambda: np.empty(0, np.int64))
     tx_boot: I64 = field(default_factory=lambda: np.empty(0, np.int64))
     seq: I64 = field(default_factory=lambda: np.empty(0, np.int64))
+    turn: I64 = field(default_factory=lambda: np.empty(0, np.int64))  # 一巡の番号（不明は -1）
     rssi: I64 = field(default_factory=lambda: np.empty(0, np.int64))
     noise: I64 = field(default_factory=lambda: np.empty(0, np.int64))
     channel: I64 = field(default_factory=lambda: np.empty(0, np.int64))
@@ -135,8 +137,12 @@ class NodeLog:
         default_factory=lambda: defaultdict(dict))  # (送った機, 起動) → 区切り → (印, 段)
     copies: list[Copy] = field(default_factory=list)
     closed: dict[int, int] = field(default_factory=dict)  # 起動 → 閉じたときの行数（# sd stop）
+    # 起動 → 開始・停止の合図と入れ違いにファイルに入った行の数（帳簿の行数には入っている）
+    crossed: dict[int, int] = field(default_factory=lambda: defaultdict(int))
     marks: list[tuple[int, int | None, dict[str, str]]] = field(default_factory=list)
     cancels: set[str] = field(default_factory=set)
+    # 基板の共通の時計: (起動, 受信時刻, 共通の時刻 [us], 時計の番号)。合わせ終えた後の分だけ
+    syncs: list[tuple[int, int, int, str]] = field(default_factory=list)
     clocks: list[tuple[int, int, int]] = field(default_factory=list)  # (起動, 受信時刻, 日時 [ms])
 
     def written(self) -> dict[int, int]:
@@ -200,7 +206,7 @@ class _Reader:
         self.step = 1
         self.now: dict[int, int] = {}  # 起動 → 最後の受信時刻 [us]（一周を直した値）
         self.node_of: dict[str, int] = {}
-        self.cols: list[list[int]] = [[] for _ in range(8)]
+        self.cols: list[list[int]] = [[] for _ in range(10)]
         self.csi = bytearray()
         self.queue, self.buffer, self.unmatched = _Total(), _Total(), _Total()
         self.usb = UsbRows()
@@ -237,16 +243,23 @@ class _Reader:
             return
         body, sep, crc = line.rstrip().rpartition("*")
         f = body.split(",")
+        boot, turn = -1, io.ROUND_UNKNOWN
+        if len(f) == io.RX_N_FIELDS_V4:
+            at = io.RX_FIELD_TX_BOOT_V4
+            boot, turn = int(f[at]), int(f[at + 1])
+            del f[at:at + 2]  # 残りは format=3 と同じ並び
         if (not sep or len(f) != io.RX_N_FIELDS_V3 or f[io.RX_FIELD_LTF_V3] != "htltf"
                 or f"{zlib.crc32(body.encode()):08x}" != crc or f[2] not in self.node_of):
             self.log.bad_rows += 1
             return
         if not self.active or self.part is None:
             self.log.outside += 1
+            self.log.crossed[self.boot] += 1
             return
         t = self.when(int(f[1]), advance=True)
         self.alive(t)
-        values = (self.boot, t, int(f[1]), self.node_of[f[2]], *map(int, f[3:7]))
+        values = (self.boot, t, int(f[1]), self.node_of[f[2]], *map(int, f[3:7]),
+                  boot, turn)
         for col, v in zip(self.cols, values, strict=True):
             col.append(v)
         self.csi += bytes.fromhex(f[-1])
@@ -317,6 +330,10 @@ class _Reader:
                 log.clocks.append((self.boot, t, int(kv["unix_ms"])))
                 if self.active:
                     self.alive(t)
+        elif line.startswith("# sync "):
+            t = self.opt(kv, advance=True)
+            if t is not None and self.active and kv["locked"] == "1":
+                log.syncs.append((self.boot, t, int(kv["mesh_us"]), kv["clock"]))
         elif line.startswith("# mark ev="):
             log.marks.append((self.boot, self.opt(kv), kv))
         elif line.startswith("# cancel ev="):
@@ -346,7 +363,8 @@ class _Reader:
         """配列にまとめ、送った機の起動回数を割り当てる."""
         log = self.log
         c = [np.array(x, dtype=np.int64) for x in self.cols]
-        log.boots, log.rx, log.rx_raw, log.tx, log.seq, log.rssi, log.noise, log.channel = c
+        log.boots, log.rx, log.rx_raw, log.tx, log.seq, log.rssi, log.noise, log.channel, \
+            log.tx_boot, log.turn = c
         log.csi = np.frombuffer(bytes(self.csi), np.int8).reshape(len(log.rx), -1) \
             if len(log.rx) else log.csi
         log.tx_boot = _tx_boots(log)
@@ -372,11 +390,11 @@ def _bits(windows: dict[int, tuple[int, int]]) -> I64:
 
 
 def _tx_boots(log: NodeLog) -> I64:
-    """送った機の起動回数（行に無い）を、受信の一覧と最も重なる起動にする（不明は 0）."""
-    out = np.zeros(len(log.rx), np.int64)
+    """送った機の起動回数。行に無ければ、受信の一覧と最も重なる起動にする（不明は 0）."""
+    out = np.maximum(log.tx_boot, 0)
     for tx in np.unique(log.tx):
         known = {boot: _bits(w) for (n, boot), w in log.lists.items() if n == tx}
-        idx = np.nonzero((log.tx == tx) & (log.seq != io.SEQ_UNKNOWN))[0]
+        idx = np.nonzero((log.tx == tx) & (log.seq != io.SEQ_UNKNOWN) & (log.tx_boot < 0))[0]
         if not known or len(idx) == 0:
             continue
         cuts = np.nonzero(np.diff(log.seq[idx]) < 0)[0] + 1  # 連番が戻った所 = 送った機の再起動
@@ -594,6 +612,17 @@ class Missing:
 
 
 @dataclass
+class Rounds:
+    """一巡（全機が 1 発ずつ送る 10 ms）の揃い方。省いた一巡は数えない."""
+
+    total: int  # 記録の間の一巡の数（端を除く）
+    full: int  # 全経路の行が揃った数
+    paths: int  # 経路の数（1 発も送らなかった機の分は除く）
+    silent: dict[int, int]  # 送った機 → 1 発も記録に無い一巡の数
+    twice: int  # 同じ機の 2 発が、同じ番号になった数（決まった時刻に送るときは 0 のはず）
+
+
+@dataclass
 class Merged:
     """まとめた結果."""
 
@@ -608,6 +637,9 @@ class Merged:
     paths: list[Route]
     missing: list[Missing]
     marks: list[tuple[float, str, str]]  # (時刻 [sec], ラベル, 印の番号)
+    rounds: Rounds | None = None  # 一巡の番号の無い記録では None
+    drift_us: tuple[float, float] | None = None  # 基板の時計どうしのずれ（99 %・最大）[us]
+    mesh_clocks: int = 0  # 記録の中の、基板の共通の時計の数（1 のはず）
 
     @property
     def unexplained(self) -> int:
@@ -705,8 +737,33 @@ def _quiet(spans: list[_Span], at: F64, heard: F64) -> list[tuple[str, float, fl
     return out
 
 
+def _turns(logs: dict[int, NodeLog], tx: int, boot: int) -> tuple[I64, I64]:
+    """送った機の (連番, 一巡の番号 − 連番)。どれかの機の行から分かる分だけを、連番の順に返す."""
+    seqs, turns = [], []
+    for log in logs.values():
+        m = (log.tx == tx) & (log.tx_boot == boot) & (log.turn >= 0) & (log.seq >= 0)
+        seqs.append(log.seq[m])
+        turns.append(log.turn[m])
+    seq, first = np.unique(np.concatenate(seqs), return_index=True)
+    return seq, np.concatenate(turns)[first] - seq
+
+
+def _not_kept(seq: I64, step: I64, turns: tuple[I64, I64]) -> NDArray[np.bool_]:
+    """保存を省く段では残さない番だったか.
+
+    一巡の番号で決める。行の無い連番の番号は、前後の行の「番号 − 連番」から求める（その間に送る番を
+    飛ばしていて、どちらか決められなければ、省いたとみなす）。番号の無い記録は、連番で決める。
+    """
+    known, diff = turns
+    if len(known) == 0:
+        return np.asarray(seq % step != 0)
+    i = np.searchsorted(known, seq)
+    lo, hi = diff[np.maximum(i - 1, 0)], diff[np.minimum(i, len(known) - 1)]
+    return np.asarray((step > 1) & ((lo != hi) | ((seq + lo) % step != 0)))
+
+
 def _classify(p: Route, log: NodeLog, spans: list[_Span], boot: int, seq: I64, at: F64,
-              sent: dict[int, tuple[int, int]] | None) -> F64:
+              sent: dict[int, tuple[int, int]] | None, turns: tuple[I64, I64]) -> F64:
     """1 つの経路・1 つの起動の連番を分けて p に足し、受けた電波の時刻を返す."""
     m = (log.tx == p.tx) & (log.tx_boot == boot)
     row = np.isin(seq, log.seq[m])
@@ -734,7 +791,7 @@ def _classify(p: Route, log: NodeLog, spans: list[_Span], boot: int, seq: I64, a
     shaky &= ~listed
     p.edge += int((near & ~inside).sum())
     p.stored += int((inside & row).sum())
-    skip = heard & ~row & (seq % step != 0)
+    skip = heard & ~row & _not_kept(seq, step, turns)
     p.skipped += int((inside & skip).sum())
     p.lost += int((inside & heard & ~row & ~skip).sum())
     p.not_sent += int((inside & unsent).sum())
@@ -779,7 +836,7 @@ def _short(log: NodeLog, copies: list[Copy], cut: bool) -> tuple[int, str]:
         booked = [c.values["rows"] for c in copies if (c.node, c.boot) == (log.node, boot)]
         if boot in log.closed:
             booked = [log.closed[boot], *booked]
-        short += max(0, max(booked, default=0) - have)
+        short += max(0, max(booked, default=0) - have - log.crossed.get(boot, 0))
     if not short:
         return 0, ""
     if any(p.source == "hole" for p in log.parts):
@@ -865,10 +922,11 @@ def merge(files: dict[int, list[Path]], sid: str) -> Merged:
         seq, at = st
         keep = (at >= origin + EDGE_US) & (at <= end - EDGE_US)
         sent = logs[tx].lists.get((tx, boot)) if tx in logs else None
+        turns = _turns(logs, tx, boot)
         for rx in logs:
             if rx != tx:
                 got[tx, rx].append(_classify(paths[tx, rx], logs[rx], spans[rx], boot, seq[keep],
-                                             at[keep], sent))
+                                             at[keep], sent, turns))
         due[tx].append(at)
     for (tx, rx), p in paths.items():
         reports[rx].lost += p.lost
@@ -879,12 +937,71 @@ def merge(files: dict[int, list[Path]], sid: str) -> Merged:
         explained += r.short_rows if logs[n].damaged else 0
         left = max(0, r.lost - r.drops.get(USB_ROWS, 0))
         r.unexplained = max(0, left - explained) + (r.short_rows if not r.short_why else 0)
+    clocks = {s[3] for log in logs.values() for s in log.syncs}
     return Merged(sid=sid, start=_wall_clock(logs, tl, origin),
                   length_sec=(end - origin) / US_PER_SEC, logs=logs, timeline=tl, origin=origin,
                   end=end, nodes=[reports[n] for n in sorted(reports)],
                   paths=[paths[k] for k in sorted(paths, key=lambda k: (k[1], k[0]))],
                   missing=[_missing(n, copies, tl, origin) for n in sorted(members - set(logs))],
-                  marks=_marks(logs, tl, origin))
+                  marks=_marks(logs, tl, origin),
+                  rounds=_rounds(logs, tl, sorted(paths), origin, end) if len(clocks) < 2 else None,
+                  drift_us=_drift(logs, tl) if len(clocks) == 1 else None, mesh_clocks=len(clocks))
+
+
+def _rounds(logs: dict[int, NodeLog], tl: Timeline, paths: list[tuple[int, int]], origin: float,
+            end: float) -> Rounds | None:
+    """一巡ごとに、全経路の行が揃ったかを数える（番号の無い記録は None）."""
+    turns: dict[tuple[int, int], I64] = {}  # 経路 → 端を除いた行の番号
+    for rx, log in logs.items():
+        inside = np.zeros(len(log.rx), bool)
+        for (n, boot), convert in tl.maps.items():
+            if n == rx:
+                i = np.nonzero(log.boots == boot)[0]
+                at = convert(log.rx[i].astype(np.float64))
+                inside[i] = (at >= origin + EDGE_US) & (at <= end - EDGE_US)
+        for tx in {t for t, r in paths if r == rx}:
+            turns[tx, rx] = log.turn[inside & (log.turn >= 0) & (log.tx == tx)]
+    if not any(len(t) for t in turns.values()):
+        return None
+    turns = {(tx, rx): t for (tx, rx), t in turns.items()
+             if any(len(u) for (other, _), u in turns.items() if other == tx)}  # 送らない機を除く
+    step = max([s for log in logs.values() for w in log.lists.values() for _, s in w.values()],
+               default=1)
+    every = np.concatenate(list(turns.values()))
+    lo, hi = int(every.min()), int(every.max())
+    kept = np.arange(lo, hi + 1) % step == 0
+    have = np.zeros(hi - lo + 1, np.int64)
+    sent = {tx: np.zeros(hi - lo + 1, bool) for tx, _ in turns}
+    twice = 0
+    for (tx, _), t in turns.items():
+        once = np.unique(t)
+        twice += len(t) - len(once)
+        have[once - lo] += 1
+        sent[tx][once - lo] = True
+    return Rounds(total=int(kept.sum()), full=int((kept & (have == len(turns))).sum()),
+                  paths=len(turns), twice=twice,
+                  silent={tx: int((kept & ~s).sum()) for tx, s in sent.items()})
+
+
+def _drift(logs: dict[int, NodeLog], tl: Timeline) -> tuple[float, float] | None:
+    """基板が記録中に合わせていた時計どうしのずれ（99 %・最大）[us].
+
+    1 秒ごとの行（``# sync``）の時刻を、共通の電波で合わせた時計（誤差 約 0.001 ms）に直して比べる。
+    """
+    curves: dict[int, tuple[F64, F64]] = {}
+    for n, log in logs.items():
+        pts = sorted((float(tl.maps[n, boot](np.array([float(t)]))[0]), mesh)
+                     for boot, t, mesh, _ in log.syncs if (n, boot) in tl.maps)
+        if len(pts) > 1:
+            at = np.array([p[0] for p in pts])
+            curves[n] = at, np.array([p[1] for p in pts], np.float64) - at
+    gaps = []
+    for (xa, ya), (xb, yb) in itertools.combinations(curves.values(), 2):
+        inside = (xa >= xb[0]) & (xa <= xb[-1])
+        gaps.append(np.abs(ya[inside] - np.interp(xa[inside], xb, yb)))
+    if not gaps or not len(all_gaps := np.concatenate(gaps)):
+        return None
+    return float(np.percentile(all_gaps, 99)), float(all_gaps.max())
 
 
 def _wall_clock(logs: dict[int, NodeLog], tl: Timeline, origin: float) -> datetime | None:
@@ -922,7 +1039,8 @@ def subcarrier_order() -> I64:
 def save(m: Merged, path: Path) -> int:
     """全機の行を時刻の順に 1 つの Parquet に書く（書いた行の数を返す）.
 
-    列: t_us（記録の始まりから [us]）・tx・rx（機番号）・tx_boot・rx_boot・seq・rssi_dbm・
+    列: t_us（記録の始まりから [us]）・tx・rx（機番号）・tx_boot・rx_boot・seq・round（一巡の番号。
+    同じ番号の行が、同じ一巡の全経路。不明は -1）・rssi_dbm・
     noise_floor_dbm・channel・rx_us（受けた機の元の受信時刻）・
     csi_re・csi_im（各 56 サブキャリア・周波数の昇順）。
 
@@ -945,7 +1063,8 @@ def save(m: Merged, path: Path) -> int:
     order = np.argsort(t_us, kind="stable")
     fields = [("t_us", pa.int64()), ("tx", pa.uint8()), ("rx", pa.uint8()),
               ("tx_boot", pa.uint32()),
-              ("rx_boot", pa.uint32()), ("seq", pa.int64()), ("rssi_dbm", pa.int8()),
+              ("rx_boot", pa.uint32()), ("seq", pa.int64()), ("round", pa.int64()),
+              ("rssi_dbm", pa.int8()),
               ("noise_floor_dbm", pa.int8()), ("channel", pa.uint8()), ("rx_us", pa.uint32()),
               ("csi_re", pa.list_(pa.int8(), width)), ("csi_im", pa.list_(pa.int8(), width))]
     meta = {"schema": PARQUET_SCHEMA, "sid": m.sid, "start": m.start.isoformat() if m.start else "",
@@ -956,7 +1075,8 @@ def save(m: Merged, path: Path) -> int:
                        metadata={f"csikit.merge.{k}": v for k, v in meta.items()})
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    names = {"tx": "tx", "tx_boot": "tx_boot", "rx_boot": "boots", "seq": "seq", "rssi_dbm": "rssi",
+    names = {"tx": "tx", "tx_boot": "tx_boot", "rx_boot": "boots", "seq": "seq",
+             "round": "turn", "rssi_dbm": "rssi",
              "noise_floor_dbm": "noise", "channel": "channel", "rx_us": "rx_raw"}
     with pq.ParquetWriter(tmp, schema, compression="zstd") as out:
         for lo in range(0, len(order), CHUNK_ROWS):
@@ -995,7 +1115,7 @@ def load_path(path: str | Path, tx: int, rx: int) -> io.RxCapture:
     if not path.exists():
         raise FileNotFoundError(f"まとめた表が見つかりません: {path}")
     meta = pq.read_schema(path).metadata or {}
-    if meta.get(b"csikit.merge.schema") != PARQUET_SCHEMA.encode():
+    if meta.get(b"csikit.merge.schema", b"").decode() not in PARQUET_READABLE:
         raise ValueError(f"{path}: csikit merge の表（版 {PARQUET_SCHEMA}）ではありません")
     table = pq.read_table(path, filters=[("tx", "=", tx), ("rx", "=", rx)])
     if table.num_rows == 0:
@@ -1031,6 +1151,12 @@ def report(m: Merged) -> Iterable[str]:
         else:
             yield (f"  N{x.node}: 共通の電波が無いので、開始の合図で大まかに合わせた"
                    "（数十 ms ずれうる）")
+    if m.drift_us is not None:
+        yield (f"  基板が記録中に合わせていた時計のずれ: 99 % {m.drift_us[0] / 1000:.3f} ms"
+               f"・最大 {m.drift_us[1] / 1000:.3f} ms")
+    if m.mesh_clocks > 1:
+        yield (f"  基板の共通の時計が {m.mesh_clocks} つある（別々に動いていた機がある。"
+               "一巡の番号は使わず、t_us で比べる）")
     for n, _ in m.timeline.unlinked:
         yield f"  N{n}: 時計を合わせられない区間がある（表に入れていない）"
     yield "機"
@@ -1068,6 +1194,14 @@ def report(m: Merged) -> Iterable[str]:
         for why, a, b in p.quiet:
             lo, hi = (a - m.origin) / US_PER_SEC, (b - m.origin) / US_PER_SEC
             yield f"      {lo:.1f}〜{hi:.1f} 秒（{hi - lo:.1f} 秒間）は 1 発も受けていない: {why}"
+    if (turn := m.rounds) is not None:
+        yield "一巡（全機が 1 発ずつ送る 10 ms）"
+        silent = "・".join(f"N{tx} {n}" for tx, n in sorted(turn.silent.items()))
+        yield (f"  全 {turn.paths} 経路が揃った {turn.full}/{turn.total}"
+               f"（{turn.full / turn.total:.1%}）")
+        yield f"  1 発も記録に無い一巡（送った機ごと）: {silent}"
+        if turn.twice:
+            yield f"  同じ番号の行が 2 つ以上ある: {turn.twice}"
     for t, label, ev in m.marks:
         yield f"印 {t:.3f} 秒  {label}（{ev}）"
     yield f"説明のつかない差: {m.unexplained}"

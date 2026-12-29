@@ -92,13 +92,17 @@ def save_npz(path: str | Path, csi: NDArray[np.complex128]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# firmware/csi-rx の出力（format=1 / format=2 / format=3）
+# firmware/csi-rx の出力（format=1 / format=2 / format=3）と firmware/csi-node の出力（format=4）
 #
 #   format=1: CSI,<rx_us>,<rssi_dbm>,<noise_floor_dbm>,<channel>,<secondary>,<sig_mode>,<mcs>,
 #             <cwb>,<stbc>,<sgi>,<first_word_invalid>,<len>,<hex>*<crc32>
 #   format=2: CSI,<rx_us>,<seq>,<rssi_dbm>,...（以下 format=1 と同じ）
 #   format=3: CSI,<rx_us>,<tx>,<seq>,<rssi_dbm>,...,<first_word_invalid>,<ltf>,<len>,<hex>*<crc32>
 #
+#   format=4: CSI,<rx_us>,<tx>,<seq>,<tx_boot>,<round>,<rssi_dbm>,...（以下 format=3 と同じ）
+#
+# format=4（2026-12-29・csi-node）: <tx_boot> は送った機の起動回数、<round> は全機共通の一巡の番号
+# （10 ms ごとに 1 進む。同じ番号の行を集めると、同じ一巡の全経路が揃う）。分からなければ -1。
 # <seq> は送信機の連番（受信機で対応が取れなければ -1）。列数で版を見分ける。
 # format=3（2026-09-23・送信機 2 台）: <tx> は送信元の MAC（12 桁の 16 進）、
 # <ltf> は <hex> に入れた区間
@@ -119,10 +123,13 @@ RX_N_FIELDS_V2: int = 15  # format=1 + seq
 RX_FIELD_SEQ_V2: int = 2
 RX_N_FIELDS_V3: int = 17  # format=2 + tx + ltf
 RX_FIELD_TX_V3: int = 2
+RX_N_FIELDS_V4: int = 19  # format=3 + tx_boot + round
+RX_FIELD_TX_BOOT_V4: int = 4  # 続いて round。この 2 列を除くと format=3 と同じ並び
 RX_FIELD_LTF_V3: int = 14  # format=3 の区間の列（CSI,rx_us,tx,seq,…,first_word_invalid の次）
 SECTION_BOTH: str = "both"  # format=1・2: LLTF + HT-LTF の両方が入っている
 SECTIONS_V3: tuple[str, ...] = ("htltf", "lltf", "raw")
 MAC_HEX_DIGITS: int = 12
+ROUND_UNKNOWN: int = -1  # 一巡の番号が無い（format=3 まで）・送った機の時計が違う
 SEQ_UNKNOWN: int = -1  # 連番が無い（format=1）または対応が取れなかった
 SEQ_MODULUS: int = 2**32  # 送信機の連番は uint32
 
@@ -169,7 +176,9 @@ class RxLine:
         raw: CSI 生データ（int8、長さ len）。
         tx: 送信元の MAC（小文字・コロン区切り。format=1・2 では None）。
         section: ``raw`` に入っている区間（format=1・2 は ``both`` = LLTF + HT-LTF、
-            format=3 は ``htltf`` / ``lltf`` / ``raw``）。
+            format=3・4 は ``htltf`` / ``lltf`` / ``raw``）。
+        tx_boot: 送った機の起動回数（format=3 までと、分からないときは None）。
+        round: 全機共通の一巡の番号（無い・分からないときは ``ROUND_UNKNOWN``）。
     """
 
     rx_us: int
@@ -187,6 +196,8 @@ class RxLine:
     raw: NDArray[np.int8]
     tx: str | None = None
     section: str = SECTION_BOTH
+    tx_boot: int | None = None
+    round: int = ROUND_UNKNOWN
 
 
 def colon_mac(mac: str) -> str:
@@ -236,6 +247,10 @@ def parse_rx_line(line: str) -> RxLine:
     fields = body.split(",")
     tx: str | None = None
     section = SECTION_BOTH
+    boot_field, round_field = "-1", str(ROUND_UNKNOWN)
+    if len(fields) == RX_N_FIELDS_V4:
+        boot_field = fields.pop(RX_FIELD_TX_BOOT_V4)
+        round_field = fields.pop(RX_FIELD_TX_BOOT_V4)  # 1 つ取り除いたので、同じ位置に来る
     if len(fields) == RX_N_FIELDS_V3:
         section = fields.pop(RX_FIELD_LTF_V3)  # 後ろの列から取り除く（前の位置がずれないように）
         tx = colon_mac(fields.pop(RX_FIELD_TX_V3))
@@ -249,10 +264,12 @@ def parse_rx_line(line: str) -> RxLine:
     else:
         raise ValueError(
             f"列数が {RX_N_FIELDS_V1}（format=1）・{RX_N_FIELDS_V2}（format=2）・"
-            f"{RX_N_FIELDS_V3}（format=3）のどれでもありません: {len(fields)}"
+            f"{RX_N_FIELDS_V3}（format=3）・{RX_N_FIELDS_V4}（format=4）のどれでもありません: "
+            f"{len(fields)}"
         )
     try:
         seq = int(seq_field)
+        tx_boot, round_no = int(boot_field), int(round_field)
         header = [int(v) for v in fields[1:-1]]
         raw = np.frombuffer(bytes.fromhex(fields[-1]), dtype=np.int8)
     except ValueError as e:
@@ -278,6 +295,8 @@ def parse_rx_line(line: str) -> RxLine:
         raw=raw,
         tx=tx,
         section=section,
+        tx_boot=tx_boot if tx_boot >= 0 else None,
+        round=round_no,
     )
 
 

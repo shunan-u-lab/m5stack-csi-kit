@@ -1,4 +1,4 @@
-// CSI の送受を兼ねる機（csi-node・docs/decisions/0010 の段階 2 まで）。
+// CSI の送受を兼ねる機（csi-node・docs/decisions/0010 の段階 3-2 まで）。
 //
 // 全機が同じファームで、100 Hz の CSI 用の電波を出しながら、グループの他の機の電波を受けて CSI をシリアルに
 // 1 行ずつ出す。ルーター・親機は使わない（ESP-NOW のブロードキャスト・固定チャンネル・固定レート）。
@@ -8,9 +8,12 @@
 // - 記録（SD。node_rec.h）の開始・停止・印は、どの 1 台で操作しても全機に効く。記録の状態（番号 epoch・
 //   セッション番号 sid・記録中か）を 1 秒ごとの合図に載せ、各機は新しい方を採る。聞き逃しても次の合図で追いつく
 // - 日時（node_time.h）は 1 台が知れば、合図で全機に伝わる
-// - CSI の行の形は受信機（firmware/csi-rx）の format=3 と同じ。<tx> で送った機を見分ける
+// - 全機共通の時計（CsiClockCore.h）を電波だけで合わせ、10 ms ごとの一巡に番号（round）を付ける。
+//   各機は一巡に 1 発、機ごとに決まった時刻に送る
+// - CSI の行の形は受信機（firmware/csi-rx）の format=3 に、送った機の起動回数と round を足した format=4。
+//   <tx> で送った機を見分ける
 // - CSI コールバックは Wi-Fi タスクで走るので、キューに積んで別のタスクで書き出す。あふれたら数える（dropped）
-// - 保存の省き方（STEP）: 送る側は 100 Hz のまま、受ける側が連番で決めて 1・1/2・1/4・1/8 を残す。
+// - 保存の省き方（STEP）: 送る側は 100 Hz のまま、受ける側が一巡の番号で決めて 1・1/2・1/4・1/8 を残す。
 //   文字にする前に省く（重いのは書き出し）。省いた数は skipped に数える
 // - 制御パケット（1 秒ごとの合図・チャンネルの変更）は、グループの鍵で署名する（firmware/shared/CsiAuth）。
 //   流し直しは「送り元の起動回数＋通し番号」が覚えている値以下なら捨てる（ctrl_replay）
@@ -23,6 +26,7 @@
 //   CH <1-13>          全機のチャンネルを変える（全機が揃えば NVS に残る）
 //   ROLE TX|RX|BOTH    CSI 用の電波を出すか・CSI を出力するか（NVS に残る）
 //   STEP AUTO|1|2|4|8  保存を省く段（再起動で AUTO）
+//   SLOT ON|OFF        一巡の決まった時刻に送るか（再起動で ON。OFF は自分の 10 ms ごと）
 //   TXP <2-20>         この機の送信出力の上限 [dBm]（再起動で既定に戻る）
 //   GROUPSET … / GROUPCLEAR   グループの登録・削除（再起動する）
 //   MSTART / MSTOP     全機の SD の記録を始める / 止める（ボタン A / B と同じ）
@@ -30,9 +34,8 @@
 //   TIME <日時> <UTC からの差 秒> / WIFISET … / WIFICLEAR   日時・NTP の Wi-Fi（node_time.h）
 //   SDLS・SDGET・SDRM・SDINFO・SDROTATE・SDEVENTS・SDFMT PACK|CSV   この機の SD（node_rec.h）
 //   REBOOT / WDTTEST   再起動 / ウォッチドッグの試験
-//   試験用のビルドだけ（CSI_NODE_TEST=1）: RATE <Hz>・REPLAY・FORGE・MUTE <秒>・REPLAYSTOP <秒>・SDFAULT <回数>
+//   試験用のビルドだけ（CSI_NODE_TEST=1）: RATE <Hz>・REPLAY・FORGE・MUTE <秒>・LATE <ms>・REPLAYSTOP <秒>・SDFAULT <回数>
 //
-// まだ無いもの: 送る順番・全機共通の時計（段階 3-2・3-3）。
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -45,6 +48,7 @@
 #include <CsiAuth.h>
 #include <CsiBoot.h>
 #include <CsiButtons.h>
+#include <CsiClockCore.h>
 #include <CsiGroup.h>
 #include <CsiLcd.h>
 #include <CsiPower.h>
@@ -126,7 +130,7 @@ constexpr uint8_t BROADCAST_ADDR[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0x
 // CSI 用の電波。1 対 1 のファーム（"CSIT"）とは識別子が違い、互いに無視する。署名は付けない
 // （中身は計測の番号だけ。命令には使わない）
 constexpr uint32_t DATA_MAGIC = 0x4E495343;  // "CSIN"
-constexpr uint16_t DATA_VERSION = 1;
+constexpr uint16_t DATA_VERSION = 3;
 struct __attribute__((packed)) DataPacket {
   uint32_t magic;
   uint16_t version;
@@ -134,14 +138,17 @@ struct __attribute__((packed)) DataPacket {
   uint8_t node;     // 機番号
   int8_t tx_qdbm;   // 送信出力の上限 [0.25 dBm]
   int8_t temp_c;    // チップの温度 [℃]（内蔵センサーの目安）
-  uint8_t reserved;
+  uint8_t hop;      // 基準の機から何台目か（0 = 基準の機）
   uint32_t boot;    // 起動回数
   uint32_t seq;     // 連番（起動で 0 に戻る。送れなくても進める）
-  uint32_t tx_ms;   // 送信時刻 [ms]（millis）
+  uint32_t round;   // 一巡の番号（clock の時計で、10 ms ごとに 1 進む）
+  uint32_t clock;   // 共通の時計の番号
+  uint32_t prev_seq;  // 送り終えたことを確かめた、前の 1 発
+  int64_t prev_us;  // それを送り終えた時刻 [us]（共通の時計。-1 = 無い）
 };
 
 constexpr uint32_t CTRL_MAGIC = 0x47495343;  // "CSIG"
-constexpr uint16_t CTRL_VERSION = 5;         // 版 4（段階 2）より前・1 対 1 の版 2 とは形が違い、互いに無視する
+constexpr uint16_t CTRL_VERSION = 6;         // 版 5（段階 3-1）より前・1 対 1 の版 2 とは形が違い、互いに無視する
 enum CtrlCmd : uint8_t {
   CTRL_HELLO = 1,      // 合図（arg = 今のチャンネル）
   CTRL_CH_PREP = 2,    // 予告: このチャンネルに移れるか（arg = チャンネル、ref = 予告の番号）
@@ -151,7 +158,7 @@ enum CtrlCmd : uint8_t {
   CTRL_MARK = 6,       // 印（body = MarkBody。初めて受けた機は 1 回だけ中継する）
   CTRL_MARK_ACK = 7,   // 印の受領（arg = 印を付けた機番号、body = MarkBody）
 };
-constexpr size_t BODY_LEN = 112;  // [byte]
+constexpr size_t BODY_LEN = 136;  // [byte]
 // 帳簿: 送り元が送った数・受けた数・書いた行数の累計（ADR 0010 の 7）。聞いた機が控えとして自分の記録に書く
 struct __attribute__((packed)) Ledger {
   uint32_t tx_seq;     // 次に送る連番（起動から）
@@ -173,6 +180,11 @@ struct __attribute__((packed)) StateBody {
   uint8_t time_src;      // 0 = 日時を知らない、1 = 他の機から聞いた、2 = 自分で知った（TIME・NTP）
   int16_t tz_min;
   int64_t unix_ms;
+  int64_t mesh_us;   // 共通の時計の今の時刻 [us]
+  int64_t start_us;  // 記録を始める時刻 [us]（共通の時計。-1 = 決まっていない）
+  uint32_t clock;    // 共通の時計の番号（0 = まだ無い）
+  uint8_t hop;
+  uint8_t reserved[3];
   Ledger ledger;
 };
 static_assert(sizeof(StateBody) == BODY_LEN, "StateBody");
@@ -300,6 +312,7 @@ struct CtrlEvent {
   uint32_t ref;
   uint32_t boot;   // 送り元の起動回数
   uint32_t rx_ms;  // 受けた時刻 [ms]
+  int64_t rx_us;   // 同 [us]（esp_timer）
   uint8_t body[BODY_LEN];
 };
 constexpr UBaseType_t CTRL_QUEUE_DEPTH = 32;
@@ -310,6 +323,96 @@ static volatile uint32_t g_seen_boot[MAX_NODES] = {};  // 署名を確かめた�
 static volatile uint32_t g_ack_ref = 0;       // 待っている予告の番号（0 = 待っていない）
 static volatile uint16_t g_ack_mask = 0;      // 了解した機
 static volatile uint16_t g_here_mask = 0;     // 今のチャンネルで合図を聞いた機
+
+// ---- 全機共通の時計（決まりは CsiClockCore.h） -------------------------------------
+// この機の時刻は esp_timer [us]。CSI の行の受信時刻（rx_us）は別の数え方だが、同じ水晶なので差は一定。
+
+constexpr int64_t TX_BIAS_US = -105;        // 送り終えの検知 − 受けた側の受信の検知 [us]（実測。test-log の 2026-12-29）
+constexpr uint32_t TX_PENDING = 16;         // 送り終えを待つ電波の数の上限
+constexpr int64_t TX_LATE_US = 50000;       // 送ってからこれより遅い検知は使わない [us]
+constexpr uint32_t RX_KEEP = 4;             // 機ごとに覚えておく、最近受けた電波の数
+static portMUX_TYPE g_clock_mux = portMUX_INITIALIZER_UNLOCKED;  // 下のすべてを守る
+static csi_clock::MeshClock g_clock;
+static csi_clock::TimestampOffset g_ts;      // esp_timer の下の 32 bit − rx_us
+struct TxPending {
+  int64_t at;    // 送るよう頼んだ時刻 [us]
+  uint32_t seq;
+  bool data;     // CSI 用の電波
+};
+static TxPending g_tx_pending[TX_PENDING];
+static uint32_t g_tx_head = 0;              // 次に入れる所
+static uint32_t g_tx_tail = 0;              // 次に送り終える所
+static bool g_tx_done_ok = false;
+static uint32_t g_tx_done_seq = 0;
+static int64_t g_tx_done_us = 0;            // 送り終えた時刻 [us]（esp_timer）
+static SemaphoreHandle_t g_send_lock = nullptr;  // 送る順と、待ちの並びを揃える
+struct RxKeep {
+  uint32_t boot;
+  uint32_t seq;
+  int64_t at;    // 受けた時刻 [us]（esp_timer）
+};
+static RxKeep g_rx_keep[MAX_NODES][RX_KEEP] = {};
+static uint32_t g_rx_count[MAX_NODES] = {};
+
+static int64_t mesh_now(bool *ready) {
+  const int64_t now = esp_timer_get_time();
+  portENTER_CRITICAL(&g_clock_mux);
+  *ready = g_clock.ready();
+  const int64_t t = g_clock.mesh(now);
+  portEXIT_CRITICAL(&g_clock_mux);
+  return t;
+}
+
+// 受けた電波の受信時刻（rx_us）を esp_timer の時刻に直す（Wi-Fi タスク）
+static int64_t local_of(uint32_t rx_us) {
+  const int64_t now = esp_timer_get_time();
+  const uint32_t d = static_cast<uint32_t>(now) - rx_us;  // 時計の差 + コールバックまでの遅れ
+  portENTER_CRITICAL(&g_clock_mux);
+  const uint32_t late = g_ts.add(d);
+  portEXIT_CRITICAL(&g_clock_mux);
+  return now - late;
+}
+
+// 相手の電波に載っていた「前の 1 発を送り終えた時刻」と、それを受けた時刻を比べる（Wi-Fi タスク）
+// 同じ時計で動いている機なら true（一巡の番号を比べてよい）
+static bool clock_sample(uint8_t node, const DataPacket &d, uint32_t rx_us) {
+  const int64_t at = local_of(rx_us);
+  portENTER_CRITICAL(&g_clock_mux);
+  RxKeep *keep = g_rx_keep[node - 1];
+  if (d.prev_us >= 0) {
+    for (uint32_t i = 0; i < RX_KEEP; i++) {
+      if (keep[i].at != 0 && keep[i].boot == d.boot && keep[i].seq == d.prev_seq) {
+        g_clock.sample(node, d.clock, d.hop, d.prev_us - TX_BIAS_US, keep[i].at);
+        break;
+      }
+    }
+  }
+  keep[g_rx_count[node - 1]++ % RX_KEEP] = {d.boot, d.seq, at};
+  const bool same = d.clock != 0 && d.clock == g_clock.clock();
+  portEXIT_CRITICAL(&g_clock_mux);
+  return same;
+}
+
+// ESP-NOW で送る。送り終えの知らせ（on_sent）には中身が無いので、送った順に並べて対応づける
+static esp_err_t radio_send(const void *data, size_t len, bool is_data, uint32_t seq) {
+  xSemaphoreTake(g_send_lock, portMAX_DELAY);
+  const int64_t now = esp_timer_get_time();
+  portENTER_CRITICAL(&g_clock_mux);
+  if (g_tx_head - g_tx_tail >= TX_PENDING ||
+      (g_tx_head != g_tx_tail && now - g_tx_pending[g_tx_tail % TX_PENDING].at > 10 * TX_LATE_US)) {
+    g_tx_tail = g_tx_head;  // 知らせが来なかった分がある。対応がずれないように捨てる
+  }
+  g_tx_pending[g_tx_head++ % TX_PENDING] = {now, seq, is_data};
+  portEXIT_CRITICAL(&g_clock_mux);
+  const esp_err_t err = esp_now_send(BROADCAST_ADDR, static_cast<const uint8_t *>(data), len);
+  if (err != ESP_OK) {
+    portENTER_CRITICAL(&g_clock_mux);
+    if (g_tx_head != g_tx_tail) g_tx_head--;
+    portEXIT_CRITICAL(&g_clock_mux);
+  }
+  xSemaphoreGive(g_send_lock);
+  return err;
+}
 
 // ---- 出力（1 行 1 回の書き込み。書き出しタスクの行と混ざらないように） --------------------
 
@@ -364,8 +467,10 @@ struct SeqEntry {
   uint32_t rx_us;
   uint32_t seq;
   uint32_t boot;  // 送った機の起動回数
+  uint32_t round;  // 一巡の番号
   uint8_t node;
   bool ctrl;  // 制御パケット（連番は無い）
+  bool round_ok;  // 同じ時計の番号
 };
 static SeqEntry g_seq_ring[SEQ_RING_SIZE];
 static uint32_t g_seq_count = 0;
@@ -373,12 +478,12 @@ static uint32_t g_last_rx_us = 0;  // 最後に受けた電波の受信時刻 [u
 static uint32_t g_last_rx_ms = 0;
 static portMUX_TYPE g_seq_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static void remember_seq(uint32_t rx_us, uint32_t seq, uint32_t boot, uint8_t node, bool ctrl) {
+static void remember_seq(const SeqEntry &e) {
   const uint32_t now = millis();
   portENTER_CRITICAL(&g_seq_mux);
-  g_seq_ring[g_seq_count % SEQ_RING_SIZE] = {rx_us, seq, boot, node, ctrl};
+  g_seq_ring[g_seq_count % SEQ_RING_SIZE] = e;
   g_seq_count++;
-  g_last_rx_us = rx_us;
+  g_last_rx_us = e.rx_us;
   g_last_rx_ms = now;
   portEXIT_CRITICAL(&g_seq_mux);
 }
@@ -452,7 +557,7 @@ static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t type) {
   uint32_t magic = 0;
   if (len >= FRAME_BODY + sizeof(magic)) memcpy(&magic, f + FRAME_BODY, sizeof(magic));
   if (magic == CTRL_MAGIC) {  // 中身は on_espnow_recv が読む。ここでは CSI を行にしない印だけを残す
-    remember_seq(pkt->rx_ctrl.timestamp, 0, 0, node, true);
+    remember_seq({pkt->rx_ctrl.timestamp, 0, 0, 0, node, true, false});
     return;
   }
   DataPacket d;
@@ -473,7 +578,8 @@ static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t type) {
     count_frame(g_peers[node - 1], d);
     if ((g_group.role & csi_group::ROLE_RX) != 0) add_window(node, d.boot, d.seq);
   }
-  remember_seq(pkt->rx_ctrl.timestamp, d.seq, d.boot, node, false);
+  const bool same_clock = clock_sample(node, d, pkt->rx_ctrl.timestamp);
+  remember_seq({pkt->rx_ctrl.timestamp, d.seq, d.boot, d.round, node, false, same_clock});
 }
 
 // 制御パケット: 一覧 → 版・グループ → 署名 → 流し直し の順に確かめ、通ったものだけを loop に渡す
@@ -515,7 +621,7 @@ static void on_espnow_recv(const uint8_t *mac, const uint8_t *data, int len) {
     if (g_ack_ref != 0 && c.arg == g_group.cfg.node && c.ref == g_ack_ref) g_ack_mask |= node_bit(node);
     return;
   }
-  CtrlEvent ev = {node, c.cmd, c.arg, c.ref, c.boot, millis(), {}};
+  CtrlEvent ev = {node, c.cmd, c.arg, c.ref, c.boot, millis(), esp_timer_get_time(), {}};
   memcpy(ev.body, c.body, sizeof(ev.body));
   xQueueSend(g_ctrl_queue, &ev, 0);  // あふれたら捨てる（送る側が繰り返す）
 }
@@ -577,6 +683,17 @@ static void on_csi(void *ctx, wifi_csi_info_t *info) {
 
 static void on_sent(const uint8_t *mac, esp_now_send_status_t status) {
   (void)mac;
+  const int64_t now = esp_timer_get_time();
+  portENTER_CRITICAL(&g_clock_mux);
+  if (g_tx_tail != g_tx_head) {
+    const TxPending p = g_tx_pending[g_tx_tail++ % TX_PENDING];
+    if (p.data && status == ESP_NOW_SEND_SUCCESS && now - p.at < TX_LATE_US) {
+      g_tx_done_ok = true;
+      g_tx_done_seq = p.seq;
+      g_tx_done_us = now;
+    }
+  }
+  portEXIT_CRITICAL(&g_clock_mux);
   if (status == ESP_NOW_SEND_SUCCESS) {
     g_cb_ok++;
   } else {
@@ -585,20 +702,22 @@ static void on_sent(const uint8_t *mac, esp_now_send_status_t status) {
 }
 
 // ---- 書き出しタスク ----------------------------------------------------------
-// 1 行の形は firmware/csi-rx の format=3 と同じ（README の「出力」）。
+// 1 行の形は format=4 = firmware/csi-rx の format=3 に、送った機の起動回数と一巡の番号を足したもの（README の「出力」）。
 
-constexpr uint16_t FORMAT_VERSION = 3;
+constexpr uint16_t FORMAT_VERSION = 4;
 constexpr uint32_t WRITER_STACK = 4096;  // [byte]
 constexpr UBaseType_t WRITER_PRIORITY = 1;
 
 // CSI の 1 行を文字にする。長さを返す
-static size_t format_row(char *line, size_t size, const CsiRecord &rec, bool matched, uint32_t seq) {
+static size_t format_row(char *line, size_t size, const CsiRecord &rec, bool matched, const SeqEntry &e) {
   static const char HEX_DIGITS[] = "0123456789abcdef";
   const uint8_t *m = g_group.cfg.macs[rec.node - 1];
   int pos = snprintf(line, size,
-                     "CSI,%lu,%02x%02x%02x%02x%02x%02x,%lld,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,htltf,%u,",
+                     "CSI,%lu,%02x%02x%02x%02x%02x%02x,%lld,%lld,%lld,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,htltf,%u,",
                      (unsigned long)rec.rx_us, m[0], m[1], m[2], m[3], m[4], m[5],
-                     matched ? static_cast<long long>(seq) : -1LL, rec.rssi_dbm, rec.noise_floor_dbm,
+                     matched ? static_cast<long long>(e.seq) : -1LL,
+                     matched ? static_cast<long long>(e.boot) : -1LL,
+                     matched && e.round_ok ? static_cast<long long>(e.round) : -1LL, rec.rssi_dbm, rec.noise_floor_dbm,
                      rec.channel, rec.secondary, rec.sig_mode, rec.mcs, rec.cwb, rec.stbc, rec.sgi,
                      rec.first_word_invalid, LTF_BYTES);
   for (uint16_t i = 0; i < LTF_BYTES; i++) {
@@ -618,10 +737,12 @@ static void pack_row(const CsiRecord &rec, bool matched, const SeqEntry &e) {
   row.rssi_dbm = rec.rssi_dbm;
   row.noise_floor_dbm = rec.noise_floor_dbm;
   row.flags = (rec.first_word_invalid ? csi_rec::FLAG_FIRST_WORD_INVALID : 0) |
-              (matched ? csi_rec::FLAG_SEQ_KNOWN : 0);
+              (matched ? csi_rec::FLAG_SEQ_KNOWN : 0) |
+              (matched && e.round_ok ? csi_rec::FLAG_ROUND_KNOWN : 0);
   row.rx_us = rec.rx_us;
   row.tx_boot = matched ? e.boot : 0;
   row.seq = matched ? e.seq : 0;
+  row.round = matched && e.round_ok ? e.round : 0;
   memcpy(row.csi, rec.buf, sizeof(row.csi));
   const csi_rec::Radio radio = {rec.channel, rec.secondary, rec.sig_mode, rec.mcs,
                                 rec.cwb,     rec.stbc,      rec.sgi};
@@ -630,7 +751,7 @@ static void pack_row(const CsiRecord &rec, bool matched, const SeqEntry &e) {
 
 static void writer_task(void *arg) {
   (void)arg;
-  static char line[96 + 2 * LTF_BYTES + 16];
+  static char line[128 + 2 * LTF_BYTES + 16];
   CsiRecord rec;
   for (;;) {
     if (xQueueReceive(g_queue, &rec, portMAX_DELAY) != pdTRUE) continue;
@@ -646,17 +767,19 @@ static void writer_task(void *arg) {
       continue;
     }
     if (!matched) g_seq_unmatched++;
-    // 文字にする前に省く。番号が分からない行は、省く間は残す番か決められないので出さない
+    // 文字にする前に省く。一巡の番号で決めるので、残した一巡には全経路が揃う（時計が違う機の行だけ、連番で決める）。
+    // 番号が分からない行は、省く間は残す番か決められないので出さない
+    const uint32_t turn = e.round_ok ? e.round : e.seq;
     const uint8_t usb_step = g_step;
     const uint8_t sd_step = g_sd_step;
-    const bool to_usb = usb_step == 1 || (matched && csi_group::keep(e.seq, usb_step));
+    const bool to_usb = usb_step == 1 || (matched && csi_group::keep(turn, usb_step));
     const bool sd_on = node_rec::rows_on();
-    const bool to_sd = sd_on && (sd_step == 1 || (matched && csi_group::keep(e.seq, sd_step)));
+    const bool to_sd = sd_on && (sd_step == 1 || (matched && csi_group::keep(turn, sd_step)));
     if (!to_usb) g_skipped++;
     if (sd_on && !to_sd) g_sd_skipped++;
     const bool sd_text = to_sd && !node_rec::packed();
     size_t len = 0;
-    if (to_usb || sd_text) len = format_row(line, sizeof(line), rec, matched, e.seq);
+    if (to_usb || sd_text) len = format_row(line, sizeof(line), rec, matched, e);
     // SD を先にする（シリアルの書き出しは待つことがある）
     if (sd_text) node_rec::line(line, len);
     if (to_sd && !sd_text) pack_row(rec, matched, e);
@@ -674,20 +797,101 @@ constexpr uint32_t SENDER_STACK = 3072;  // [byte]
 constexpr UBaseType_t SENDER_PRIORITY = 5;
 constexpr BaseType_t SENDER_CORE = 1;    // Wi-Fi のタスクはコア 0
 
+// 送り方は 2 つ:
+// - 順番（SLOT ON。既定）: 共通の時計の一巡（10 ms）ごとに、機ごとに決まった時刻に 1 発送る
+// - 自由（SLOT OFF）: 自分の 10 ms ごとに送る（段階 3-1 までの送り方。比べるために残す）
+
+static volatile bool g_slot_on = true;
+static volatile uint32_t g_round_late = 0;   // 遅れて次の一巡に入ったので、送らずに飛ばした数
+static TaskHandle_t g_sender = nullptr;
+static esp_timer_handle_t g_slot_timer = nullptr;
+constexpr int64_t SLOT_MIN_WAIT_US = 100;    // これより短い待ちは待たない [us]
+constexpr uint32_t SLOT_WAIT_LIMIT_MS = 100; // タイマーの知らせが来ないときの上限 [ms]
+
+static void on_slot(void *arg) {
+  (void)arg;
+  xTaskNotifyGive(g_sender);
+}
+
+static int64_t own_slot() {
+  uint8_t rank = 0;
+  for (uint8_t n = 1; n < g_group.cfg.node; n++) {
+    if (!csi_group::is_zero_mac(g_group.cfg.macs[n - 1])) rank++;
+  }
+  return csi_clock::slot_offset(rank, g_group.cfg.count);
+}
+
+// 自分の番まで待つ。送ってよければ true と一巡の番号
+static bool wait_slot(int64_t slot, uint32_t *round) {
+  static uint32_t s_clock = 0;
+  static int64_t s_last = -1;
+  bool ready = false;
+  const int64_t now = mesh_now(&ready);
+  if (!ready) {
+    vTaskDelay(1);
+    return false;
+  }
+  const uint32_t clock = g_clock.clock();
+  if (clock != s_clock) {  // 別の時計の番号とは比べられない
+    s_clock = clock;
+    s_last = -1;
+  }
+  int64_t r = csi_clock::next_round(now, slot, s_last);
+  if (r * csi_clock::ROUND_US + slot - now > csi_clock::REWIND_US) r = csi_clock::next_round(now, slot, -1);
+  s_last = r;
+  const int64_t wait = r * csi_clock::ROUND_US + slot - now;
+  if (wait > SLOT_MIN_WAIT_US) {
+    esp_timer_stop(g_slot_timer);  // 動いていなければ失敗するが、かまわない
+    ulTaskNotifyTake(pdTRUE, 0);
+    if (esp_timer_start_once(g_slot_timer, wait) != ESP_OK) {
+      vTaskDelay(1);
+      return false;
+    }
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SLOT_WAIT_LIMIT_MS));
+  }
+  if (mesh_now(&ready) >= (r + 1) * csi_clock::ROUND_US) {
+    g_round_late++;
+    return false;
+  }
+  *round = static_cast<uint32_t>(r);
+  return true;
+}
+
 static void sender_task(void *arg) {
   (void)arg;
+  const int64_t slot = own_slot();
   TickType_t wake = xTaskGetTickCount();
   uint32_t carry_us = 0;
   for (;;) {
-    // 1 ms に満たない端数は次に繰り越し、平均の回数を合わせる
-    carry_us += g_send_interval_us;
-    vTaskDelayUntil(&wake, carry_us / US_PER_TICK);
-    carry_us %= US_PER_TICK;
+    uint32_t round = 0;
+    const bool by_slot = g_slot_on && g_send_interval_us == csi_clock::ROUND_US;
+    if (by_slot) {
+      const bool go = wait_slot(slot, &round);
+      wake = xTaskGetTickCount();
+      if (!go) continue;
+    } else {
+      // 1 ms に満たない端数は次に繰り越し、平均の回数を合わせる
+      carry_us += g_send_interval_us;
+      vTaskDelayUntil(&wake, carry_us / US_PER_TICK);
+      carry_us %= US_PER_TICK;
+    }
     if ((g_group.role & csi_group::ROLE_TX) == 0 || g_radio_off || g_muted) continue;
     const uint32_t seq = g_seq;
-    const DataPacket d = {DATA_MAGIC, DATA_VERSION, g_group.cfg.gid, g_group.cfg.node, g_tx_qdbm,
-                          g_temp_c, 0, g_group.boot, seq, millis()};
-    if (esp_now_send(BROADCAST_ADDR, reinterpret_cast<const uint8_t *>(&d), sizeof(d)) != ESP_OK) {
+    DataPacket d = {DATA_MAGIC, DATA_VERSION, g_group.cfg.gid, g_group.cfg.node, g_tx_qdbm,
+                    g_temp_c, 0, g_group.boot, seq, round, 0, 0, -1};
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&g_clock_mux);
+    const bool ready = g_clock.ready();
+    d.clock = g_clock.clock();
+    d.hop = g_clock.shown_hop();
+    if (!by_slot) d.round = static_cast<uint32_t>(g_clock.mesh(now) / csi_clock::ROUND_US);
+    if (g_tx_done_ok) {
+      d.prev_seq = g_tx_done_seq;
+      d.prev_us = g_clock.mesh(g_tx_done_us);
+    }
+    portEXIT_CRITICAL(&g_clock_mux);
+    if (!ready) continue;  // 起動してから共通の時計が決まるまで（最大約 2.5 秒）は送らない
+    if (radio_send(&d, sizeof(d), true, seq) != ESP_OK) {
       g_send_err++;
     } else {
       add_window(g_group.cfg.node, g_group.boot, seq);
@@ -757,6 +961,7 @@ static void format_mac(char out[13], const uint8_t mac[csi_group::MAC_LEN]) {
 
 // 記録の状態（loop だけが読み書きする。電波で配り、NVS にも残す）
 static csi_rec::RecState g_rec;
+static int64_t g_start_mesh = -1;   // 記録を始める時刻 [us]（共通の時計。-1 = 分からない）
 static uint32_t g_start_at_ms = 0;  // 記録を始める時刻 [ms]（millis）
 static uint32_t g_open_sid = 0;     // 今の記録（0 = 無し。SD が無くても入る）
 
@@ -785,7 +990,7 @@ static void print_header(Print &out) {
     format_mac(peer, g_group.cfg.macs[n - 1]);
     out.printf("# tx id=%u mac=%s name=N%u%s\n", n, peer, n, n == first ? " primary=1" : "");
   }
-  out.printf("# columns=CSI,rx_us,tx,seq,rssi_dbm,noise_floor_dbm,channel,secondary,sig_mode,"
+  out.printf("# columns=CSI,rx_us,tx,seq,tx_boot,round,rssi_dbm,noise_floor_dbm,channel,secondary,sig_mode,"
              "mcs,cwb,stbc,sgi,first_word_invalid,ltf,len,hex*crc32\n");
 }
 
@@ -794,10 +999,10 @@ static void print_session(Print &out, const char *source) {
   char mac[13];
   format_mac(mac, g_mac);
   out.printf("# mesh session sid=%08lx gid=%04x node=%u mac=%s boot=%lu epoch=%lu started_by=%u "
-             "source=%s uptime_ms=%lu usb_step=%u sd_step=%u time_source=%s fw=%s\n",
+             "source=%s uptime_ms=%lu usb_step=%u sd_step=%u slot=%s time_source=%s fw=%s\n",
              (unsigned long)g_rec.sid, g_group.cfg.gid, g_group.cfg.node, mac, (unsigned long)g_group.boot,
              (unsigned long)g_rec.epoch, g_rec.by, source, (unsigned long)millis(), g_step, g_sd_step,
-             node_time::source_name(), CSI_FW_VERSION);
+             g_slot_on ? "on" : "off",              node_time::source_name(), CSI_FW_VERSION);
 }
 
 static void print_file_header(Print &out, const char *source, int32_t start_in_ms) {
@@ -883,6 +1088,9 @@ void setup() {
   g_sd_step = default_sd_step();
   g_rec = g_group.rec;
   if (g_group.channel >= CHANNEL_MIN && g_group.channel <= CHANNEL_MAX) g_channel = g_group.channel;
+  g_send_lock = xSemaphoreCreateMutex();
+  if (g_send_lock == nullptr) halt("xSemaphoreCreateMutex", ESP_ERR_NO_MEM);
+  g_clock.begin(g_group.ok ? g_group.cfg.node : 0, esp_timer_get_time());
   setup_radio();
   check(esp_wifi_get_mac(WIFI_IF_STA, g_mac), "esp_wifi_get_mac");
   Serial.write('\n');
@@ -901,8 +1109,12 @@ void setup() {
   if (xTaskCreate(writer_task, "csi_writer", WRITER_STACK, nullptr, WRITER_PRIORITY, nullptr) != pdPASS) {
     halt("xTaskCreate writer", ESP_ERR_NO_MEM);
   }
+  esp_timer_create_args_t slot = {};
+  slot.callback = on_slot;
+  slot.name = "slot";
+  check(esp_timer_create(&slot, &g_slot_timer), "esp_timer_create slot");
   if (g_group.ok && xTaskCreatePinnedToCore(sender_task, "csi_sender", SENDER_STACK, nullptr,
-                                            SENDER_PRIORITY, nullptr, SENDER_CORE) != pdPASS) {
+                                            SENDER_PRIORITY, &g_sender, SENDER_CORE) != pdPASS) {
     halt("xTaskCreate sender", ESP_ERR_NO_MEM);
   }
   Serial.flush();
@@ -947,6 +1159,14 @@ static StateBody state_body() {
   b.tz_min = node_time::tz_min();
   b.unix_ms = node_time::unix_ms();
   b.ledger = own_ledger();
+  const int64_t now = esp_timer_get_time();
+  portENTER_CRITICAL(&g_clock_mux);
+  const csi_clock::Beacon c = g_clock.beacon(now, g_rec.rec != 0);
+  portEXIT_CRITICAL(&g_clock_mux);
+  b.clock = c.clock;
+  b.hop = c.hop;
+  b.mesh_us = c.mesh_us;
+  b.start_us = g_rec.rec != 0 ? g_start_mesh : -1;
   return b;
 }
 
@@ -957,7 +1177,7 @@ static void send_packet(uint8_t cmd, uint16_t arg, uint32_t ref, const void *bod
                   g_group.boot, ++s_ctr, {}, {}};
   memcpy(c.body, body, sizeof(c.body));
   if (!csi_auth::sign(g_group.key, reinterpret_cast<const uint8_t *>(&c), CTRL_SIGNED_LEN, c.tag)) return;
-  esp_now_send(BROADCAST_ADDR, reinterpret_cast<const uint8_t *>(&c), sizeof(c));
+  radio_send(&c, sizeof(c), false, 0);
   g_last_sent = c;
 #if CSI_NODE_TEST
   if (cmd == CTRL_HELLO && g_rec.epoch > 0 && g_rec.rec == 0) g_last_stop = c;
@@ -1115,7 +1335,7 @@ static uint32_t g_join_until_ms = 0;
 static bool g_heard = false;             // 起動の後、仲間の合図を聞いた
 
 // 記録の状態を変える（自分の操作か、他の機から聞いた新しい状態）
-static void set_state(const csi_rec::RecState &next, uint32_t start_at_ms, uint8_t from) {
+static void set_state(const csi_rec::RecState &next, uint32_t start_at_ms, int64_t start_mesh, uint8_t from) {
   g_rec = next;
   g_group.rec = next;
   // 電源が切れても続きから始められるように、配る前に残す。記録中のチャンネルも残す（起動したときに同じ所を聞く）
@@ -1125,6 +1345,7 @@ static void set_state(const csi_rec::RecState &next, uint32_t start_at_ms, uint8
     if (!csi_group::save_channel(g_channel)) note_printf("# err cmd=prefs reason=channel\n");
   }
   g_start_at_ms = start_at_ms;
+  g_start_mesh = start_mesh;
   g_burst = STATE_BURST;
   if (next.rec != 0 && next.sid != g_open_sid) g_rows_started = false;  // 前の記録の値を画面に出さない
   g_mark_flash_until_ms = millis();  // 「MARK n OK」が残っていても、開始・停止をすぐ画面に出す
@@ -1151,7 +1372,13 @@ static void command_start(const char *source, bool reply) {
   next.by = g_group.cfg.node;
   g_ack_cmd = reply ? "MSTART" : nullptr;
   note_printf("# mesh start source=%s\n", source);
-  set_state(next, millis() + START_DELAY_MS, next.by);
+  // 全機が同じ一巡から記録を始められるように、共通の時計の時刻で予告する
+  bool ready = false;
+  const int64_t now = mesh_now(&ready);
+  int64_t start = now + START_DELAY_MS * US_PER_MS;
+  start -= start % csi_clock::ROUND_US;
+  set_state(next, millis() + (ready ? static_cast<uint32_t>((start - now) / US_PER_MS) : START_DELAY_MS),
+            ready ? start : -1, next.by);
 }
 
 static void command_stop(const char *source, bool reply) {
@@ -1169,7 +1396,7 @@ static void command_stop(const char *source, bool reply) {
   next.by = g_group.cfg.node;
   g_ack_cmd = reply ? "MSTOP" : nullptr;
   note_printf("# mesh stop source=%s\n", source);
-  set_state(next, millis(), next.by);
+  set_state(next, millis(), -1, next.by);
 }
 
 // 帳簿を 1 行書く（# ledger）。rx_us は、この行を書いた機の受信時刻（まだ何も受けていなければ -1）
@@ -1201,11 +1428,68 @@ static void copy_ledger(const CtrlEvent &ev, const StateBody &b) {
   write_ledger(ev.node, ev.boot, b.ledger);
 }
 
+// 時計が変わった出来事を書く（時刻が飛びうるので、記録にも残す）
+static void note_clock(csi_clock::Event ev, uint8_t from) {
+  static const char *const NAMES[] = {"none", "start", "adopt", "step", "takeover", "foreign"};
+  static uint32_t s_foreign_ms = 0;
+  if (ev == csi_clock::Event::NONE) return;
+  if (ev == csi_clock::Event::FOREIGN) {  // 合図のたびに来るので、間を空ける
+    if (s_foreign_ms != 0 && millis() - s_foreign_ms < 10 * REPORT_INTERVAL_MS) return;
+    s_foreign_ms = millis() | 1u;
+  }
+  bool ready = false;
+  const int64_t now = mesh_now(&ready);
+  note_printf("# mesh clock event=%s from=%u clock=%08lx hop=%u mesh_us=%lld\n",
+              NAMES[static_cast<uint8_t>(ev)], from, (unsigned long)g_clock.clock(), g_clock.hop(),
+              (long long)now);
+}
+
+static void handle_clock(const CtrlEvent &ev, const StateBody &b) {
+  csi_clock::Beacon c;
+  c.clock = b.clock;
+  c.hop = b.hop;
+  c.rec = b.rec != 0;
+  c.mesh_us = b.mesh_us;
+  portENTER_CRITICAL(&g_clock_mux);
+  const csi_clock::Event e = g_clock.hello(ev.node, c, ev.rx_us, g_rec.rec != 0);
+  portEXIT_CRITICAL(&g_clock_mux);
+  note_clock(e, ev.node);
+}
+
+static void poll_clock() {
+  if (!g_group.ok || g_radio_off) return;
+  const uint32_t random = esp_random();
+  const int64_t now = esp_timer_get_time();
+  portENTER_CRITICAL(&g_clock_mux);
+  const csi_clock::Event e = g_clock.poll(now, random);
+  portEXIT_CRITICAL(&g_clock_mux);
+  note_clock(e, g_group.cfg.node);
+}
+
+// 1 秒ごと: 共通の時計と、CSI の行の受信時刻の対応（csikit merge が、記録中のずれを確かめる）
+static void report_clock() {
+  const int64_t now = esp_timer_get_time();
+  portENTER_CRITICAL(&g_clock_mux);
+  const csi_clock::MeshClock c = g_clock;
+  g_ts.tick();
+  const uint32_t off = g_ts.value();
+  const bool known = g_ts.known();
+  portEXIT_CRITICAL(&g_clock_mux);
+  if (!c.ready() || !known) return;
+  note_printf("# sync clock=%08lx mesh_us=%lld rx_us=%lu hop=%u src=%u locked=%u adj_us=%ld windows=%lu "
+              "late=%lu\n",
+              (unsigned long)c.clock(), (long long)c.mesh(now),
+              (unsigned long)(static_cast<uint32_t>(now) - off), c.hop(), c.source(), c.locked() ? 1u : 0u,
+              (long)c.last_adjust_us(), (unsigned long)c.windows(),
+              (unsigned long)g_round_late);
+}
+
 // 他の機の合図: 新しい記録の状態を採り、日時を受け取る
 static void handle_state(const CtrlEvent &ev) {
   StateBody b;
   memcpy(&b, ev.body, sizeof(b));
   g_heard = true;
+  handle_clock(ev, b);
   g_peer_state[ev.node - 1].epoch = b.epoch;
   g_peer_state[ev.node - 1].sd = b.sd;
   copy_ledger(ev, b);
@@ -1224,7 +1508,15 @@ static void handle_state(const CtrlEvent &ev) {
   next.sid = b.sid;
   next.rec = b.rec != 0 ? 1 : 0;
   next.by = b.by;
-  if (csi_rec::newer(next, g_rec)) set_state(next, ev.rx_ms + b.start_in_ms, ev.node);
+  if (!csi_rec::newer(next, g_rec)) return;
+  uint32_t start_at_ms = ev.rx_ms + b.start_in_ms;
+  bool ready = false;
+  const int64_t now = mesh_now(&ready);
+  if (b.start_us >= 0 && b.start_in_ms > 0 && ready && b.clock == g_clock.clock()) {
+    const int64_t left_ms = (b.start_us - now) / US_PER_MS;
+    if (left_ms >= 0 && left_ms <= 2 * START_DELAY_MS) start_at_ms = millis() + static_cast<uint32_t>(left_ms);
+  }
+  set_state(next, start_at_ms, b.start_us, ev.node);
 }
 
 // 受信の一覧（# rxlist）と送信の一覧（# txlist）の書き出し。all ならたまりかけの分も出す
@@ -1711,6 +2003,16 @@ static void command_step(const char *arg) {
   note_printf("# ack cmd=STEP step=%u sd_step=%u auto=%u\n", g_step, g_sd_step, g_step_auto ? 1u : 0u);
 }
 
+// 送り方を変える（再起動で ON）
+static void command_slot(const char *arg) {
+  if (strcmp(arg, "ON") != 0 && strcmp(arg, "OFF") != 0) {
+    note_printf("# err cmd=SLOT reason=bad_arg\n");
+    return;
+  }
+  g_slot_on = strcmp(arg, "ON") == 0;
+  note_printf("# ack cmd=SLOT slot=%s\n", g_slot_on ? "on" : "off");
+}
+
 static void command_tx_power(const char *arg) {
   char *end = nullptr;
   const float dbm = strtof(arg, &end);
@@ -1770,7 +2072,7 @@ static void command_rate(const char *arg) {
 
 // 試験用: 直前に送った制御パケットをそのまま流し直す（他の機の ctrl_replay が増えるはず）
 static void command_replay() {
-  esp_now_send(BROADCAST_ADDR, reinterpret_cast<const uint8_t *>(&g_last_sent), sizeof(g_last_sent));
+  radio_send(&g_last_sent, sizeof(g_last_sent), false, 0);
   note_printf("# ack cmd=REPLAY ctr=%lu\n", (unsigned long)g_last_sent.ctr);
 }
 
@@ -1780,7 +2082,7 @@ static void command_forge() {
   c.cmd = CTRL_CH_PREP;
   c.arg = CHANNEL_MIN;
   c.ctr += 1000;
-  esp_now_send(BROADCAST_ADDR, reinterpret_cast<const uint8_t *>(&c), sizeof(c));
+  radio_send(&c, sizeof(c), false, 0);
   note_printf("# ack cmd=FORGE\n");
 }
 
@@ -1792,6 +2094,18 @@ static void command_mute(const char *arg) {
   g_mute_until_ms = millis() + strtoul(arg, nullptr, 10) * 1000;
   g_muted = true;
   note_printf("# ack cmd=MUTE\n");
+}
+
+// 試験用: 時計を捨てて黙り、指定した時間 [ms] の後に起動し直したふりをする（起動の順番を試す）
+static void command_late(const char *arg) {
+  const uint32_t ms = strtoul(arg, nullptr, 10);
+  g_mute_until_ms = millis() + ms;
+  g_muted = true;
+  portENTER_CRITICAL(&g_clock_mux);
+  g_clock = csi_clock::MeshClock();
+  g_clock.begin(g_group.cfg.node, esp_timer_get_time() + ms * 1000LL);
+  portEXIT_CRITICAL(&g_clock_mux);
+  note_printf("# ack cmd=LATE ms=%lu\n", (unsigned long)ms);
 }
 
 // 試験用: 録音しておいた「停止」の合図を、指定した秒数だけ流し続ける（記録が止まらないはず）
@@ -1812,7 +2126,7 @@ static void poll_test() {
     note_printf("# mute end\n");
   }
   if (g_replay_until_ms != 0) {
-    esp_now_send(BROADCAST_ADDR, reinterpret_cast<const uint8_t *>(&g_last_stop), sizeof(g_last_stop));
+    radio_send(&g_last_stop, sizeof(g_last_stop), false, 0);
     if (static_cast<int32_t>(millis() - g_replay_until_ms) >= 0) g_replay_until_ms = 0;
   }
 }
@@ -1852,6 +2166,8 @@ static void handle_command(char *line) {
     command_role(line + 5);
   } else if (strncmp(line, "STEP ", 5) == 0) {
     command_step(line + 5);
+  } else if (strncmp(line, "SLOT ", 5) == 0) {
+    command_slot(line + 5);
   } else if (strncmp(line, "TXP ", 4) == 0) {
     command_tx_power(line + 4);
   } else if (strncmp(line, "GROUPSET ", 9) == 0) {
@@ -1875,6 +2191,8 @@ static void handle_command(char *line) {
     command_forge();
   } else if (strncmp(line, "MUTE ", 5) == 0) {
     command_mute(line + 5);
+  } else if (strncmp(line, "LATE ", 5) == 0) {
+    command_late(line + 5);
   } else if (strncmp(line, "REPLAYSTOP ", 11) == 0) {
     command_replay_stop(line + 11);
 #endif
@@ -2091,6 +2409,7 @@ static void report(uint32_t elapsed_ms) {
                 (unsigned long)g_sd_skipped, (unsigned long)dropped, (unsigned long)g_window_lost);
   }
   if (g_open_sid != 0) write_ledger(g_group.cfg.node, g_group.boot, own_ledger());
+  report_clock();
   uint32_t rx_us = 0;
   if (node_time::known() && rx_us_at(millis(), &rx_us)) {  // 受信時刻と日時の対応（記録どうしを大まかに揃える）
     note_printf("# clock rx_us=%lu unix_ms=%lld source=%s\n", (unsigned long)rx_us,
@@ -2129,6 +2448,7 @@ void loop() {
   poll_commands();
   handle_ctrl();
   poll_join();
+  poll_clock();
   poll_session();
   node_rec::poll();
   poll_receipt();

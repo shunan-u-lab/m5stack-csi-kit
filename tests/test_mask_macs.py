@@ -97,6 +97,17 @@ def test_refuses_broken_crc_and_overwrite_and_same_dir(tmp_path: Path,
     assert REAL_TX not in err.lower() and REAL_RX not in err.lower()
 
 
+def test_masks_format_4(tmp_path: Path) -> None:
+    """csi-node の行（format=4）の送信元も伏せる."""
+    f = csi_line(3).rpartition("*")[0].split(",")
+    body = ",".join([*f[:4], "12", "3456", *f[4:]])
+    line = f"{body}*{zlib.crc32(body.encode()):08x}"
+    script = load_script()
+    mapping = script.anonymize.build_mapping([line])
+    out, = script.anonymize.mask_lines([line], mapping)
+    assert REAL_TX not in out and script.anonymize.find_leaks(out) == 0
+
+
 def test_find_leaks_catches_unkeyed_mac() -> None:
     """キーの無い所に残った MAC も見逃さない（見逃さない側に倒す）."""
     assert anonymize.find_leaks(f"# note something {REAL_TX}") == 1

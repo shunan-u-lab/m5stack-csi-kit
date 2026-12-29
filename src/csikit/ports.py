@@ -34,6 +34,8 @@ RX_BAUD = 921600  # firmware/csi-rx の SERIAL_BAUD [bit/s]
 IDENTIFY_BAUDS = (RX_BAUD, TX_BAUD)
 READ_TIMEOUT_SEC = 0.2  # 1 行を待つ時間 [sec]
 SETTLE_SEC = 0.2  # 開いてから、途中の行を捨てるまで待つ時間 [sec]
+# 溜まった分を捨てた後、命令を送る前に読み捨てる行数の上限（CSI の行で約 0.1 秒分）
+CATCH_UP_LINES = 20
 WHO_TIMEOUT_SEC = 1.5  # WHO の応答を待つ時間 [sec]（送り直したら、そこから数え直す）
 # 起動の行（受信機・送信機）。読んだら、起動中に届いて答えてもらえなかった WHO を送り直す
 # （送受を兼ねる csi-node の見出しは受信機と同じ）
@@ -45,6 +47,7 @@ MAC_HEX_LEN = 12  # 区切りなしの MAC の長さ [文字]
 
 _WHO = re.compile(r"^(?:\[tx\]|#) who (?P<body>.*)$")
 _KV = re.compile(r"(\w+)=(\S+)")
+_REPLY = re.compile(r"(?:\[tx\]|#) (?:who |(?:ack|err) cmd=)")
 
 
 class SerialPort(Protocol):
@@ -160,18 +163,32 @@ def open_no_reset(port: str, baud: int) -> SerialPort:
 
 
 def read_line(port: SerialPort) -> str:
-    """1 行を読む（末尾の改行を除く。読めない文字は置き換える）."""
-    return port.readline().decode("ascii", errors="replace").rstrip("\r\n")
+    """1 行を読む（末尾の改行を除く。読めない文字は置き換える）.
+
+    ポートを開いて溜まった分を捨てた直後は、CSI の行の末尾と改行が消えて、命令への応答がその後ろに
+    つながることがある（2026-12-29 に実機で 120 回中 12 回）。その場合は、応答の所からを返す。
+    """
+    line = port.readline().decode("ascii", errors="replace").rstrip("\r\n")
+    reply = _REPLY.search(line)
+    return line[reply.start():] if reply else line
 
 
 def flush_partial_line(port: SerialPort, sleep: Callable[[float], None] = time.sleep) -> None:
     """改行を 1 つ送って、相手の命令の受け口に残った途中の行を終わらせ、届いていた行を捨てる.
 
-    空の行はどちらのファームも黙って捨てる。
+    空の行はどちらのファームも黙って捨てる。CSI の行が流れていると、読まずに待つ間に OS の受け口が
+    あふれて約 0.1 秒分が消える。命令への応答がそこに重ならないよう、少し読み進めてから戻る。
     """
     port.write(b"\n")
     sleep(SETTLE_SEC)
     port.reset_input_buffer()
+    for _ in range(CATCH_UP_LINES):
+        line = read_line(port)
+        if line.startswith(BOOT_LINE_PREFIXES):
+            port.write(b"\n")  # 起動中に入った化けた文字を、次の命令から切り離す
+            break
+        if not line:
+            break
 
 
 def parse_who(line: str, port: str = "", baud: int = 0) -> Board | None:

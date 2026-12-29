@@ -158,3 +158,24 @@ def test_open_no_reset_lowers_rts_before_dtr(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(serial, "Serial", _RecordingSerial)
     ports.open_no_reset("/dev/ttyACM9", RX_BAUD)
     assert _RecordingSerial.log == ["open", "rts=False", "dtr=False"]
+
+
+def test_read_line_finds_reply_glued_to_broken_row() -> None:
+    """末尾の消えた CSI の行の後ろにつながった応答も、応答の行として読む."""
+    class Glued:
+        """決まった 1 行だけを返すポート."""
+
+        def __init__(self, line: bytes) -> None:
+            self.line = line
+
+        def readline(self) -> bytes:
+            """1 行."""
+            return self.line
+
+    def read(line: bytes) -> str:
+        return ports.read_line(Glued(line))  # type: ignore[arg-type]
+
+    assert read(b"CSI,1,0200# ack cmd=STEP step=1\n") == "# ack cmd=STEP step=1"
+    assert read(b"CSI,1,02[tx] err cmd=TXP reason=x\n") == "[tx] err cmd=TXP reason=x"
+    assert read(b"CSI,1,02# who role=node mac=0\n").startswith("# who role=node")
+    assert read(b"# stats dropped=0\n") == "# stats dropped=0"
