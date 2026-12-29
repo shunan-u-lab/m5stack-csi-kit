@@ -30,6 +30,19 @@ Wi-Fi CSI を研究する学生が、M5Stack Basic 2 台・PC・USB ケーブル
 - **要らないもの:** Wi-Fi ルーター、ほかのマイコンの基板・アンテナ・配線、Arduino IDE などの開発環境（ファームを自分で変える人だけ PlatformIO が要ります）
 - **`uv` の外で入れるもの:** Windows・Mac の USB ドライバ（要る場合だけ。下の 1.）
 
+## 版の選び方
+
+| 使い方 | 版 |
+|---|---|
+| **2 台**（送信機 1・受信機 1）で記録する | [`v0.1.1`](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.1) |
+| 3 台以上で記録をそろえる | `v0.2.0` で開発する予定（**まだ使えません**。[設計の案](docs/decisions/0010-mesh-group-recording.md)） |
+
+`main` は開発中の内容に変わっていきます。**使うときは、版を指定して取ってください**（下の 1. の命令）。
+`v0.2.0` が出た後も `v0.1.1` は残り、同じ手順で使えます。
+
+- ファームと PC 側の道具は、同じ版に揃えてください。手順書も、その版に入っているものを読んでください
+- 後の版で直した不具合は、`v0.1.1` には入りません
+
 ## はじめかた
 
 ### 1. 道具を入れる
@@ -37,11 +50,13 @@ Wi-Fi CSI を研究する学生が、M5Stack Basic 2 台・PC・USB ケーブル
 [uv](https://docs.astral.sh/uv/) を入れてから:
 
 ```sh
-git clone https://github.com/shunan-u-lab/m5stack-csi-kit.git
+git clone --branch v0.1.1 https://github.com/shunan-u-lab/m5stack-csi-kit.git
 cd m5stack-csi-kit
 uv sync                        # Python とライブラリ
 uv tool install esptool        # 書き込みの道具
 ```
+
+取るときに `detached HEAD` という英語の説明が出ますが、版を指定したときの正常な表示です。
 
 Windows・Mac では USB ドライバが要ることがあります（M5Stack Basic の USB 変換チップは、新しい版が CH9102、古い版が CP2104）。
 Linux では、シリアルポートを使える集団（Debian・Ubuntu は `dialout`）に入ってからログインし直してください。
@@ -51,7 +66,7 @@ Debian・Ubuntu では、モニタの窓を出す部品も入れてください:
 
 ### 2. ファームウェアを用意する
 
-[Releases](https://github.com/shunan-u-lab/m5stack-csi-kit/releases) から `csi-tx-m5stack-basic.bin` と
+[`v0.1.1` のリリース](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.1) から `csi-tx-m5stack-basic.bin` と
 `csi-rx-m5stack-basic.bin` を取り、`out/firmware/` に置きます（`SHA256SUMS` で確かめられます）。
 
 自分でビルドする場合（ファームを変えたい人向け）:
