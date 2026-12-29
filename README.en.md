@@ -29,6 +29,19 @@ The goal: with two M5Stack Basic boards, a PC and two USB cables — no router a
 - **Not needed:** a Wi-Fi router, other boards, antennas or wiring, an IDE such as Arduino IDE (PlatformIO only if you want to change the firmware)
 - **Installed outside `uv`:** a USB driver on Windows or macOS (only if needed; see step 1)
 
+## Which version to use
+
+| Use | Version |
+|---|---|
+| Record with **two boards** (one transmitter, one receiver) | [`v0.1.1`](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.1) |
+| Coordinated recording with three or more boards | Planned for `v0.2.0` (**not available yet**; [design proposal](docs/decisions/0010-mesh-group-recording.md), Japanese) |
+
+`main` will change as development continues, so **get a specific version** (the command in step 1).
+`v0.1.1` stays available and works the same way after `v0.2.0` is released.
+
+- Use the same version for the firmware and the PC-side tools, and read the documentation included in that version
+- Fixes made in later versions are not added to `v0.1.1`
+
 ## Getting started
 
 ### 1. Install the tools
@@ -36,11 +49,13 @@ The goal: with two M5Stack Basic boards, a PC and two USB cables — no router a
 Install [uv](https://docs.astral.sh/uv/), then:
 
 ```sh
-git clone https://github.com/shunan-u-lab/m5stack-csi-kit.git
+git clone --branch v0.1.1 https://github.com/shunan-u-lab/m5stack-csi-kit.git
 cd m5stack-csi-kit
 uv sync                        # Python and libraries
 uv tool install esptool        # flashing tool
 ```
+
+Git prints a note about a `detached HEAD`; that is normal when you clone a specific version.
 
 On Windows and macOS you may need a USB driver (the USB-serial chip of the M5Stack Basic is a CH9102 on newer units and a CP2104 on older ones).
 On Linux, join the group that may use serial ports (`dialout` on Debian/Ubuntu) and log in again.
@@ -51,7 +66,7 @@ On a **Chromebook**, turn on the Linux development environment and share the M5S
 ### 2. Get the firmware
 
 Download `csi-tx-m5stack-basic.bin` and `csi-rx-m5stack-basic.bin` from
-[Releases](https://github.com/shunan-u-lab/m5stack-csi-kit/releases) into `out/firmware/` (check them against `SHA256SUMS`).
+[the `v0.1.1` release](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.1) into `out/firmware/` (check them against `SHA256SUMS`).
 
 To build it yourself (if you want to change the firmware):
 
