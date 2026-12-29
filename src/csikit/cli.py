@@ -375,6 +375,11 @@ def cmd_merge(args: argparse.Namespace) -> int:
     return 1 if result.unexplained else 0
 
 
+def _power_text(dbm: float | None) -> str:
+    """送信出力の表示（分からなければ空）."""
+    return "" if dbm is None else f"  出力 {dbm:.1f} dBm"
+
+
 def cmd_mesh_status(args: argparse.Namespace) -> int:
     """グループの全機が電波で見えるかを出す."""
     board = need_grouped_node(args.port)
@@ -382,12 +387,13 @@ def cmd_mesh_status(args: argparse.Namespace) -> int:
     print(f"N{st.node}（{board.port}）から見たグループ {board.gid}: "
           f"{sum(p.state == 'ok' for p in st.peers) + 1}/{st.nodes} 台・ch{st.channel}"
           f"・{f'記録中（sid {st.sid}）' if st.recording else '記録していない'}")
-    print(f"  N{st.node}: この機  SD {SD_NAMES.get(st.sd, st.sd)}  日時 {st.now}")
+    print(f"  N{st.node}: この機  SD {SD_NAMES.get(st.sd, st.sd)}{_power_text(st.tx_power_dbm)}"
+          f"  日時 {st.now}")
     names = {"ok": "見える", "lost": "見失った", "never": "まだ見えない"}
     for p in st.peers:
         detail = ("" if p.state == "never" else
                   f"  RSSI {p.rssi_dbm} dBm  欠け {p.loss_ratio:.1%}  合図 {p.heard_ms} ms 前"
-                  f"  SD {SD_NAMES.get(p.sd, p.sd)}")
+                  f"  SD {SD_NAMES.get(p.sd, p.sd)}{_power_text(p.tx_power_dbm)}")
         print(f"  N{p.node}: {names.get(p.state, p.state)}{detail}")
     if not st.complete:
         print("見えない機は、電源・距離・登録（csikit doctor）を確かめてください", file=sys.stderr)

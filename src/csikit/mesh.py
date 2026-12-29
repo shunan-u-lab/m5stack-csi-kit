@@ -39,6 +39,7 @@ class NodeState:
     missing: int  # 飛んだ連番の数（起動から）
     rssi_dbm: int
     sd: str = UNKNOWN  # no_card・ready・recording・error
+    tx_power_dbm: float | None = None  # その機の送信出力の上限 [dBm]（分からなければ None）
 
     @property
     def loss_ratio(self) -> float:
@@ -59,11 +60,18 @@ class Status:
     sid: str = ""  # 記録中（か最後）のセッション番号
     sd: str = UNKNOWN  # この 1 台の SD
     now: str = "-"  # この 1 台の日時（知らなければ -）
+    tx_power_dbm: float | None = None  # この 1 台の送信出力の上限 [dBm]
 
     @property
     def complete(self) -> bool:
         """全機が見えているか."""
         return len(self.peers) == self.nodes - 1 and all(p.state == "ok" for p in self.peers)
+
+
+def _power(fields: dict[str, str]) -> float | None:
+    """送信出力の欄 [dBm]（無い版・まだ分からないとき（0 以下）は None）."""
+    value = float(fields.get("tx_power_dbm", 0))
+    return value if value > 0 else None
 
 
 def parse_node(line: str) -> NodeState | None:
@@ -74,7 +82,8 @@ def parse_node(line: str) -> NodeState | None:
     try:
         return NodeState(node=int(kv["node"]), state=kv["state"], heard_ms=int(kv["heard_ms"]),
                          frames=int(kv["frames"]), missing=int(kv["missing"]),
-                         rssi_dbm=int(kv["rssi_dbm"]), sd=kv.get("sd", UNKNOWN))
+                         rssi_dbm=int(kv["rssi_dbm"]), sd=kv.get("sd", UNKNOWN),
+                         tx_power_dbm=_power(kv))
     except (KeyError, ValueError):
         return None
 
@@ -107,7 +116,8 @@ def status(board: ports.Board, opener: ports.Opener = ports.open_no_reset,
         return Status(node=int(reply.fields["node"]), nodes=int(reply.fields["nodes"]),
                       channel=int(reply.fields["channel"]), peers=tuple(peers),
                       recording=reply.fields.get("rec") == "1", sid=reply.fields.get("sid", ""),
-                      sd=reply.fields.get("sd", UNKNOWN), now=reply.fields.get("now", "-"))
+                      sd=reply.fields.get("sd", UNKNOWN), now=reply.fields.get("now", "-"),
+                      tx_power_dbm=_power(reply.fields))
     except (KeyError, ValueError) as e:
         raise control.ControlError(f"{board.port}: MSTAT の応答を読めません") from e
 

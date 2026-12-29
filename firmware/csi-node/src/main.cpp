@@ -148,7 +148,7 @@ struct __attribute__((packed)) DataPacket {
 };
 
 constexpr uint32_t CTRL_MAGIC = 0x47495343;  // "CSIG"
-constexpr uint16_t CTRL_VERSION = 6;         // 版 5（段階 3-1）より前・1 対 1 の版 2 とは形が違い、互いに無視する
+constexpr uint16_t CTRL_VERSION = 7;         // 版 6（段階 3-2 の初め）より前・1 対 1 の版 2 とは形が違い、互いに無視する
 enum CtrlCmd : uint8_t {
   CTRL_HELLO = 1,      // 合図（arg = 今のチャンネル）
   CTRL_CH_PREP = 2,    // 予告: このチャンネルに移れるか（arg = チャンネル、ref = 予告の番号）
@@ -184,7 +184,9 @@ struct __attribute__((packed)) StateBody {
   int64_t start_us;  // 記録を始める時刻 [us]（共通の時計。-1 = 決まっていない）
   uint32_t clock;    // 共通の時計の番号（0 = まだ無い）
   uint8_t hop;
-  uint8_t reserved[3];
+  uint8_t clock_ref;      // 時計の基準の機の番号（255 = 知らない）
+  uint8_t clock_ref_age;  // その消息の古さ [0.1 秒]
+  uint8_t reserved;
   Ledger ledger;
 };
 static_assert(sizeof(StateBody) == BODY_LEN, "StateBody");
@@ -1165,6 +1167,8 @@ static StateBody state_body() {
   portEXIT_CRITICAL(&g_clock_mux);
   b.clock = c.clock;
   b.hop = c.hop;
+  b.clock_ref = c.ref;
+  b.clock_ref_age = c.ref_age;
   b.mesh_us = c.mesh_us;
   b.start_us = g_rec.rec != 0 ? g_start_mesh : -1;
   return b;
@@ -1448,6 +1452,8 @@ static void handle_clock(const CtrlEvent &ev, const StateBody &b) {
   csi_clock::Beacon c;
   c.clock = b.clock;
   c.hop = b.hop;
+  c.ref = b.clock_ref;
+  c.ref_age = b.clock_ref_age;
   c.rec = b.rec != 0;
   c.mesh_us = b.mesh_us;
   portENTER_CRITICAL(&g_clock_mux);
@@ -1947,10 +1953,11 @@ static void command_mstat() {
     if ((want & node_bit(n)) == 0) continue;
     const Peer &p = g_peers[n - 1];
     note_printf("# mstat node=%u state=%s heard_ms=%ld frames=%lu missing=%lu restarts=%lu boot=%lu "
-                "rssi_dbm=%d sd=%s epoch=%lu\n",
+                "rssi_dbm=%d tx_power_dbm=%.2f sd=%s epoch=%lu\n",
                 n, peer_alive(n, PEER_LOST_MS) ? "ok" : p.hello ? "lost" : "never",
                 p.hello ? static_cast<long>(millis() - p.hello_ms) : -1L, (unsigned long)p.frames,
                 (unsigned long)p.missing, (unsigned long)p.restarts, (unsigned long)p.boot, p.rssi_dbm,
+                p.tx_qdbm / QDBM_PER_DBM,
                 p.hello ? sd_name(static_cast<node_rec::Sd>(g_peer_state[n - 1].sd)) : "unknown",
                 (unsigned long)g_peer_state[n - 1].epoch);
   }
@@ -1959,10 +1966,10 @@ static void command_mstat() {
   char iso[40] = "-";
   node_time::format_iso(iso, sizeof(iso));
   note_printf("# ack cmd=MSTAT node=%u nodes=%u channel=%u missing=%s rec=%u sid=%08lx epoch=%lu by=%u sd=%s "
-              "file=%s now=%s time_source=%s\n",
+              "file=%s now=%s time_source=%s tx_power_dbm=%.2f\n",
               g_group.cfg.node, g_group.cfg.count, g_channel, missing, g_rec.rec, (unsigned long)g_rec.sid,
               (unsigned long)g_rec.epoch, g_rec.by, sd_name(node_rec::state()), node_rec::file_name(), iso,
-              node_time::source_name());
+              node_time::source_name(), tx_power_dbm());
 }
 
 static void command_role(const char *arg) {
@@ -2306,6 +2313,7 @@ static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
            g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
   snprintf(st.lines[1], sizeof(st.lines[1]), "CH %u  %s  1/%u", g_channel,
            csi_group::role_name(g_group.role), g_step);
+  snprintf(st.lines_right[1], sizeof(st.lines_right[1]), "%.1fdBm", g_tx_qdbm / QDBM_PER_DBM);
   snprintf(st.lines[2], sizeof(st.lines[2]), "send %.0f  recv %.0f Hz", send_hz, recv_hz);
   snprintf(st.lines[3], sizeof(st.lines[3]), "loss %.1f%%  drop %lu", loss_pct, (unsigned long)g_dropped);
   snprintf(st.lines[4], sizeof(st.lines[4]), "SD %s %.5s %.0fM", sd_name(node_rec::state()),
