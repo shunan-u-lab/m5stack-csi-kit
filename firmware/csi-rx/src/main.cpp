@@ -2308,7 +2308,8 @@ static void sd_get(const char *arg) {
   const int64_t sent = sd_log::send(name, static_cast<uint32_t>(offset), Serial, feed_watchdog);
   Serial.flush();
   g_serial_paused = false;
-  if (sent < 0) note_printf("# err cmd=SDGET reason=cannot_read name=%s\n", name);
+  // 途中でやめたとき（SEND_ABORTED）は # sd get abort が出ている。2 行目を出すと PC が次の応答と取り違える
+  if (sent < 0 && sent != sd_log::SEND_ABORTED) note_printf("# err cmd=SDGET reason=cannot_read name=%s\n", name);
 }
 
 static void sd_ls() {

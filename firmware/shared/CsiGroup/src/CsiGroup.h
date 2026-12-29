@@ -16,6 +16,7 @@
 #include <CsiAuth.h>
 
 #include "CsiGroupCore.h"
+#include "CsiRecordCore.h"
 
 namespace csi_group {
 
@@ -29,6 +30,7 @@ constexpr const char *PREF_BOOT0 = "boot0";  // その初期値（「登録し�
 constexpr const char *PREF_ROLE = "role";
 constexpr const char *PREF_SEEN = "seen";    // 機番号ごとの、最後に受け付けた起動回数
 constexpr const char *PREF_CH = "ch";        // 最後に全機が揃ったチャンネル（無ければ 0）
+constexpr const char *PREF_REC = "rec";      // 記録の状態（csi_rec::RecState。再起動した機が続きから始める）
 constexpr uint32_t REBOOT_DELAY_MS = 50;     // 応答を出し切ってから再起動するまで [ms]
 
 enum Role : uint8_t { ROLE_TX = 1, ROLE_RX = 2, ROLE_BOTH = 3 };
@@ -41,6 +43,7 @@ struct State {
   uint8_t role = ROLE_BOTH;
   uint32_t seen[MAX_NODES] = {};
   uint8_t channel = 0;         // 最後に全機が揃ったチャンネル（0 = 記録なし）
+  csi_rec::RecState rec;       // 最後に採った記録の状態
   bool ok = false;             // 登録済みで、起動回数も進められた
   const char *reason = "not_grouped";  // ok でない理由
 };
@@ -79,6 +82,7 @@ inline State begin() {
   st.role = role >= ROLE_TX && role <= ROLE_BOTH ? role : ROLE_BOTH;
   if (p.getBytesLength(PREF_SEEN) == sizeof(st.seen)) p.getBytes(PREF_SEEN, st.seen, sizeof(st.seen));
   st.channel = p.getUChar(PREF_CH, 0);
+  if (p.getBytesLength(PREF_REC) == sizeof(st.rec)) p.getBytes(PREF_REC, &st.rec, sizeof(st.rec));
   const uint32_t next = prev + 1;
   const bool boot_ok = p.putUInt(PREF_BOOT, next) == sizeof(next) && p.getUInt(PREF_BOOT, 0) == next;
   p.end();
@@ -149,6 +153,14 @@ inline bool save_channel(uint8_t channel) {
   Preferences p;
   if (!p.begin(NVS_NS, false)) return false;
   const bool ok = p.putUChar(PREF_CH, channel) == sizeof(channel);
+  p.end();
+  return ok;
+}
+
+inline bool save_rec(const csi_rec::RecState &rec) {
+  Preferences p;
+  if (!p.begin(NVS_NS, false)) return false;
+  const bool ok = p.putBytes(PREF_REC, &rec, sizeof(rec)) == sizeof(rec);
   p.end();
   return ok;
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -241,3 +242,48 @@ def test_cli_group_options_need_group(capsys: pytest.CaptureFixture[str]) -> Non
     assert cli.main(["flash", "--group", "--ports", "p0"]) == 1
     assert cli.main(["flash", "--group", "--ports", "p0", "p0"]) == 1
     assert "2 回" in capsys.readouterr().err
+
+
+def test_cli_start_mark_stop(wired: dict[str, FakeDevice],
+                             capsys: pytest.CaptureFixture[str]) -> None:
+    """Mesh start は日時を教えてから始め、カードの無い機を知らせる。二重の開始・停止は断る."""
+    wired["p0"].no_card = "2"
+    assert cli.main(["mesh", "start"]) == 0
+    out = capsys.readouterr()
+    assert "SD に記録中の機番号: 1,3" in out.out and "記録しない機番号: 2" in out.err
+    assert [c.split()[0] for c in wired["p0"].received if c][-2:] == ["TIME", "MSTART"]
+    assert cli.main(["mesh", "status"]) == 0
+    assert "記録中（sid 7f3a91c2）" in capsys.readouterr().out
+    assert cli.main(["mesh", "start"]) == 1
+    assert "もう記録中" in capsys.readouterr().err
+    wired["p0"].missing_nodes = "3"
+    assert cli.main(["mesh", "mark", "door"]) == 0
+    assert "印が届かなかった機番号: 3" in capsys.readouterr().err
+    assert cli.main(["mesh", "mark", "ドア"]) == 1
+    assert cli.main(["mesh", "stop"]) == 0
+    assert "返事が無い機番号: 3" in capsys.readouterr().err
+    assert cli.main(["mesh", "mark"]) == 1
+
+
+def test_time_command_has_ms_and_offset() -> None:
+    """日時は [ms]、UTC からの差は [sec]."""
+    t = datetime(2027, 1, 15, 14, 0, 0, 250000, tzinfo=timezone(timedelta(hours=9)))
+    ms, tz = mesh.time_command(t).split()[1:]
+    local = t.astimezone().utcoffset()
+    assert int(ms) == round(t.timestamp() * 1000) and local is not None
+    assert int(tz) == local.total_seconds()
+
+
+def test_mesh_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Mesh check は、説明のつかない差があれば終了コード 1."""
+    good = tmp_path / "a.csv"
+    lines = [f"# tx id=2 mac={M2} name=N2", "# mesh session sid=1 usb_step=1 sd_step=1",
+             *(f"CSI,0,{M2},{s},-40" for s in range(8)),
+             f"# rxlist node=2 boot=9 base=0 bits=ff{'0' * 30}"]
+    good.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert cli.main(["mesh", "check", str(good)]) == 0
+    assert "N2 から: 行 8/8" in capsys.readouterr().out
+    good.write_text("\n".join(x for x in lines if ",5,-40" not in x) + "\n", encoding="utf-8")
+    assert cli.main(["mesh", "check", str(good)]) == 1
+    good.write_text("CSI,1\n", encoding="utf-8")
+    assert cli.main(["mesh", "check", str(good)]) == 1

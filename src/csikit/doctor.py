@@ -249,6 +249,10 @@ def check_group(boards: Sequence[ports.Board]) -> list[Check]:
     if len({b.fw for b in nodes}) > 1:
         versions = "・".join(f"N{b.node} {b.fw}" for b in nodes)
         out.append(Check(Level.INFO, "版", f"{versions} で違う（揃えたほうがよい）"))
+    no_card = [f"N{b.node}" for b in joined if " sd=no_card " in b.who]
+    if no_card:
+        out.append(Check(Level.INFO, "SD カード", f"{'・'.join(no_card)} に無い（SD に記録しない。"
+                         "差してあるなら、電源を切って差し直す）"))
     return out
 
 

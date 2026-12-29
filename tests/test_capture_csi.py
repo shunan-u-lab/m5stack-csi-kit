@@ -334,3 +334,70 @@ def test_reset_capture_opens_normally(tmp_path: Path, monkeypatch: pytest.Monkey
     fake.pending = [b"# CSI receiver format=3\n"]
     cap.capture("COM4", 921600, 0.1, tmp_path / "x.csv", reset=True)  # ここでは開き方だけを見る
     assert fake.dtr_reset and b"WHO\n" not in fake.written
+
+
+class FakeNodePort(FakeRx):
+    """グループの機（MSTART・MSTOP・HEAD に答える）."""
+
+    WHO = b"# who role=node mac=020000000002 channel=11 format=3 paired=1 node=1 nodes=2"
+
+    def __init__(self, start: bytes) -> None:
+        """start: MSTART への応答."""
+        super().__init__()
+        self.start = start
+        self.sent: list[bytes] = []
+
+    def write(self, data: bytes) -> int:
+        """命令を覚え、応答を次の読み取りの前に積む."""
+        self.sent += data.splitlines()
+        return super().write(data)
+
+    def read(self, size: int) -> bytes:
+        """応答があれば先に返す."""
+        replies = {b"MSTART": self.start, b"HEAD": b"# tx id=2 mac=020000000001 name=N2",
+                   b"MSTOP": b"# ack cmd=MSTOP sid=7f3a91c2 ok=1 missing=2"}
+        for cmd in [c for c in self.sent if c in replies and c not in self.done]:
+            self.done.append(cmd)
+            return replies[cmd] + b"\n"
+        return super().read(size)
+
+    done: list[bytes]
+
+
+@pytest.mark.parametrize(("reply", "stops"), [
+    (b"# ack cmd=MSTART sid=7f3a91c2 ok=1,2 missing=- recording=1 no_card=2 error=-", True),
+    (b"# err cmd=MSTART reason=already_recording sid=7f3a91c2", False)])
+def test_capture_starts_and_stops_all_sd(tmp_path: Path, reply: bytes, stops: bool) -> None:
+    """グループの機では、全機の SD を始めて止める。もう記録中なら止めない."""
+    port = FakeNodePort(reply)
+    port.done = []
+    path = tmp_path / "20270115-140000-x.csv"
+
+    def opener(name: str, baud: int, reset: bool) -> FakeNodePort:
+        return port
+
+    stats = cap.capture("COM4", 921600, 0.2, path, reset=False, opener=opener, mesh_mode=True,
+                        mesh_sd=True)
+    names = [c.split()[0] for c in port.sent]
+    assert names[:3] == [b"HEAD", b"TIME", b"MSTART"] and (b"MSTOP" in names) == stops
+    text, notes = cap.mesh_report(stats)
+    if stops:
+        assert "sid 7f3a91c2" in text and len(notes) == 2 and "機番号: 2" in notes[0]
+        assert stats.names == {"02:00:00:00:00:01": "N2"}
+        assert "# ack cmd=MSTOP" in path.read_text(encoding="utf-8")
+    else:
+        assert text == "" and "触っていません" in notes[0]
+
+
+def test_summary_uses_node_names() -> None:
+    """グループの記録の要約は、MAC ではなく機番号で書く."""
+    stats = cap.CaptureStats()
+    out = stdio.StringIO()
+    for n in (2, 3):
+        cap.handle_line(f"# tx id={n} mac=02000000000{n} name=N{n}".encode(), out, stats)
+        for i in range(3):
+            stats.rx_us.append(i * 10_000 + n)
+            stats.seq.append(i)
+            stats.tx.append(f"02:00:00:00:00:0{n}")
+    summary = stats.summary()
+    assert "tx_N2_ok=3" in summary and "tx_N3_ok=3" in summary and "0200" not in summary

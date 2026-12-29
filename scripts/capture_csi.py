@@ -17,6 +17,11 @@ CRC 不一致の行（USB 転送で壊れた行）と、形式の合わない行
 （``# who role=rx mac=… channel=… tx_mac=…``）が記録に残るので、リセットしたときの起動時の
 表示と同じく、メタデータの下書きに MAC とチャンネルが入る。
 
+``--mesh``（``csikit record`` が、グループの機 csi-node のときに付ける）では、機の一覧を記録に残し、
+PC の日時を教えてから全機の SD の記録を始め、終わりに止める。
+USB と SD の記録は同じ ``sid`` の行を持つ。
+SD が要らなければ ``--no-sd``。もう記録中なら SD には触らない（始めも止めもしない）。
+
 失敗時の挙動:
 - ポートが無い・ラベルが不正・同名ファイルがある → 何も書かずに終了（終了コード 1）
 - 開始から ``NO_DATA_TIMEOUT_SEC`` 秒たっても CSI 行が 1 つも来ない → 原因の候補を示して
@@ -40,7 +45,7 @@ from typing import Any, TextIO
 import numpy as np
 import serial
 
-from csikit import io, meta, ports
+from csikit import io, mesh, meta, ports
 
 DEFAULT_PORT = "/dev/ttyUSB0"
 DEFAULT_BAUD = 921600  # firmware/csi-rx の SERIAL_BAUD
@@ -48,6 +53,8 @@ DEFAULT_OUT_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
 DEFAULT_META_DIR = Path(__file__).resolve().parent.parent / "data" / "meta"
 TX_INTERVAL_US = 10_000  # 送信機の送信間隔 [µs]（firmware/csi-tx の SEND_INTERVAL_MS）
 READ_CHUNK_BYTES = 65536
+MESH_STOP_TIMEOUT_SEC = 5.0  # 全機の停止の返事を待つ上限（ファームは 2.5 秒でまとめる）
+NODE_NAME_PATTERN = re.compile(r"N\d+")  # グループの機番号の名前（MAC の代わりに表示する）
 WHO_COMMAND = b"WHO\n"  # リセットしない記録で、受信機の MAC・チャンネルを記録に残すため
 READ_TIMEOUT_SEC = 0.2
 RESET_PULSE_SEC = 0.1
@@ -58,6 +65,7 @@ MAX_BAD_RATIO = 0.01  # CRC 不一致がこれを超えたら警告
 MIN_RATE_RATIO = 0.9  # 実効レートが送信レートのこの割合を下回ったら警告
 LABEL_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,40}")
 TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
+MESH_REPLY_PATTERN = re.compile(r"# (?:ack|err) cmd=(MSTART|MSTOP) ")
 DROPPED_PATTERN = re.compile(r"\bdropped=(\d+)\b")
 
 
@@ -100,6 +108,8 @@ class CaptureStats:
     tx: list[str | None] = field(default_factory=list)  # 行ごとの送信元（format=3 より前は None）
     last_receiver_stats: str = ""
     primary_tx: str | None = None  # 受信機の見出しにある主の送信機
+    names: dict[str, str] = field(default_factory=dict)  # 送信機の MAC → 機番号の名前（N2 など）
+    replies: dict[str, str] = field(default_factory=dict)  # MSTART・MSTOP → 応答の行
 
     def groups(self) -> dict[str | None, list[int]]:
         """送信元 → 行の添字（主の送信機が先頭、あとは行の多い順）。不明なら全体で 1 つ."""
@@ -160,7 +170,7 @@ class CaptureStats:
         parts += self._seq_parts(primary, "")
         if len(groups) > 1:
             for name, idx in groups.items():
-                key = f"tx_{(name or 'unknown').replace(':', '')}_"
+                key = f"tx_{self.names.get(name or '', (name or 'unknown').replace(':', ''))}_"
                 parts.append(f"{key}ok={len(idx)}")
                 if (timing := self._timing(idx)) is not None:
                     parts.append(f"{key}rate_hz={timing[1]:.1f}")
@@ -181,7 +191,7 @@ class CaptureStats:
         for name, idx in self.groups().items():
             timing = self._timing(idx)
             if timing is not None and timing[0] > 0 and timing[1] < MIN_RATE_RATIO * expected_hz:
-                who = f"送信機 {name} の" if name else ""
+                who = f"送信機 {self.names.get(name, name)} の" if name else ""
                 found.append(
                     f"{who}実効レートが {expected_hz:.0f} Hz の {MIN_RATE_RATIO:.0%} 未満です")
         # 受信機の dropped は起動からの累計（--no-reset では記録前の分も含む）
@@ -218,6 +228,10 @@ def handle_line(line: bytes, out: TextIO, stats: CaptureStats) -> None:
         out.write(text + "\n")
         if stats.primary_tx is None and (m := io.PRIMARY_TX_PATTERN.match(text)):
             stats.primary_tx = io.colon_mac(m.group(1) or m.group(2))
+        if (tx := io.parse_tx_header(text)) and NODE_NAME_PATTERN.fullmatch(tx[1] or ""):
+            stats.names[tx[0]] = str(tx[1])
+        if m := MESH_REPLY_PATTERN.match(text):
+            stats.replies[m.group(1)] = text
         if text.startswith("# stats"):
             stats.last_receiver_stats = text
     elif text.strip():
@@ -284,7 +298,8 @@ def open_for_capture(port: str, baud: int, reset: bool) -> Any:
 
 def capture(port: str, baud: int, duration_sec: float, path: Path, reset: bool,
             opener: Callable[[str, int, bool], Any] = open_for_capture,
-            tx_fw: str | None = None) -> CaptureStats:
+            tx_fw: str | None = None, mesh_mode: bool = False,
+            mesh_sd: bool = False) -> CaptureStats:
     """シリアルを読み、``path`` に記録する.
 
     Args:
@@ -297,6 +312,8 @@ def capture(port: str, baud: int, duration_sec: float, path: Path, reset: bool,
         opener: ポートを開く関数（テスト用）。
         tx_fw: 送信機のファームの版。渡せば ``# capture tx_fw=…`` の行を記録に残す
             （メタデータの下書きが読む。受信機は送信機の版を知らないため）。
+        mesh_mode: グループの機（csi-node）か。機の一覧を記録に残す。
+        mesh_sd: 全機の SD の記録も始め、終わりに止める。
 
     Returns:
         集計。
@@ -315,6 +332,10 @@ def capture(port: str, baud: int, duration_sec: float, path: Path, reset: bool,
             out.write(fw_line + "\n")
         if reset:
             reset_receiver(ser)
+        if mesh_mode:
+            ser.write(b"HEAD\n")
+        if mesh_sd:
+            ser.write(f"{mesh.time_command()}\nMSTART\n".encode("ascii"))
         started = time.monotonic()
         try:
             while time.monotonic() - started < duration_sec:
@@ -330,8 +351,49 @@ def capture(port: str, baud: int, duration_sec: float, path: Path, reset: bool,
                     )
         except KeyboardInterrupt:
             print("中断しました。ここまでの記録を残します", file=sys.stderr)
+        finally:
+            if mesh_sd and not stats.replies.get("MSTART", "").startswith("# err"):
+                stop_mesh(ser, assembler, out, stats)
         out.write(f"# summary {stats.summary()}\n")
     return stats
+
+
+def stop_mesh(ser: Any, assembler: LineAssembler, out: TextIO, stats: CaptureStats,
+              clock: Callable[[], float] = time.monotonic) -> None:
+    """全機の SD の記録を止め、返事が来るまでの行も記録に残す.
+
+    Args:
+        ser: 開いたポート。
+        assembler: 記録に使っている行の組み立て。
+        out: 書き出し先。
+        stats: 更新する集計（返事は ``replies["MSTOP"]``）。
+        clock: 時計（テストで差し替える）。
+    """
+    ser.write(b"MSTOP\n")
+    deadline = clock() + MESH_STOP_TIMEOUT_SEC
+    while "MSTOP" not in stats.replies and clock() < deadline:
+        for line in assembler.feed(ser.read(READ_CHUNK_BYTES)):
+            handle_line(line, out, stats)
+
+
+def mesh_report(stats: CaptureStats) -> tuple[str, list[str]]:
+    """全機の SD の記録の結果を、1 行の説明と注意の一覧にする."""
+    start = stats.replies.get("MSTART", "")
+    kv = dict(meta.KEY_VALUE_PATTERN.findall(start))
+    if not start.startswith("# ack"):
+        reason = kv.get("reason", "応答なし")
+        note = ("もう記録中だったので、SD の記録には触っていません"
+                if reason == "already_recording"
+                else f"SD の記録を始められませんでした（{reason}）")
+        return "", [note]
+    notes = [f"{text}: {kv[key]}" for key, text in (
+        ("no_card", "SD カードが無く記録しなかった機番号"), ("error", "SD に書けなかった機番号"),
+        ("missing", "開始の返事が無かった機番号")) if kv.get(key, "-") != "-"]
+    stop = dict(meta.KEY_VALUE_PATTERN.findall(stats.replies.get("MSTOP", "")))
+    if stop.get("missing") != "-":
+        notes.append(f"停止を確かめられなかった機番号: {stop.get('missing', '全部')}"
+                     "（uv run csikit mesh status で確かめてください）")
+    return f"SD の記録: sid {kv.get('sid')}・機番号 {kv.get('recording')}", notes
 
 
 def wait_before_start(delay_sec: float, sleep: Callable[[float], None] = time.sleep,
@@ -426,8 +488,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="記録を始める前に待つ時間 [sec]（部屋を出る間の動きを入れない）")
     parser.add_argument("--tx-fw",
                         help="送信機のファームの版（csikit record が WHO で調べて渡す）")
+    parser.add_argument("--mesh", action="store_true",
+                        help="グループの機（csi-node）。全機の SD の記録も始めて、終わりに止める")
+    parser.add_argument("--no-sd", action="store_true", help="--mesh で、SD の記録を始めない")
     add_meta_arguments(parser)
     args = parser.parse_args(argv)
+    mesh_sd = args.mesh and not args.no_sd
 
     if args.duration <= 0:
         print(f"--duration は正の値: {args.duration}", file=sys.stderr)
@@ -458,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"記録中 {args.duration:.0f} 秒 → {path}", file=sys.stderr)
     try:
         stats = capture(args.port, args.baud, args.duration, path, reset=not args.no_reset,
-                        tx_fw=args.tx_fw)
+                        tx_fw=args.tx_fw, mesh_mode=args.mesh, mesh_sd=mesh_sd)
     except TimeoutError as e:
         path.unlink(missing_ok=True)
         print(e, file=sys.stderr)
@@ -468,6 +534,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(stats.summary())
+    if mesh_sd:
+        text, notes = mesh_report(stats)
+        if text:
+            print(text)
+        for note in notes:
+            print(f"注意: {note}", file=sys.stderr)
     for warning in stats.warnings():
         print(f"警告: {warning}", file=sys.stderr)
     write_meta_draft(path, args)
