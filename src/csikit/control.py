@@ -29,7 +29,8 @@ TX_POWER_MIN_DBM = 2.0  # 送信出力として受け付ける範囲 [dBm]（ESP
 TX_POWER_MAX_DBM = 20.0
 # 応答を待つ時間 [sec]。CH は送信機の了解を最大 3 回待ち、TXPS はさらに 3 秒の確認がある
 REPLY_TIMEOUT_SEC = 15.0
-_PREFIX = {"tx": "[tx]", "rx": "#"}  # 応答の行の始まり（送信機・受信機）
+_PREFIX = {"tx": "[tx]", "rx": "#", "node": "#"}  # 応答の行の始まり
+_SECRET_COMMANDS = ("PAIRSET", "GROUPSET")  # 鍵を含むので、ここからは送らない
 _FIELD = re.compile(r"(\w+)=(\S+)")
 
 
@@ -59,7 +60,8 @@ def send(board: ports.Board, command: str,
          opener: ports.Opener = ports.open_no_reset,
          clock: Callable[[], float] = time.monotonic,
          sleep: Callable[[float], None] = time.sleep,
-         timeout_sec: float = REPLY_TIMEOUT_SEC) -> Reply:
+         timeout_sec: float = REPLY_TIMEOUT_SEC,
+         on_line: Callable[[str], None] | None = None) -> Reply:
     """1 台に命令を 1 行送り、その命令への ``ack`` か ``err`` を待つ.
 
     Args:
@@ -69,15 +71,16 @@ def send(board: ports.Board, command: str,
         clock: 時計（テスト用）。
         sleep: 待つ関数（テスト用）。
         timeout_sec: 応答を待つ時間 [sec]。
+        on_line: 応答までに来たほかの行を渡す先（None なら捨てる）。
 
     Returns:
         応答。
 
     Raises:
-        ControlError: ``PAIRSET`` を渡された・時間内に応答が無い。
+        ControlError: 鍵を含む命令を渡された・時間内に応答が無い。
     """
     name = command.split()[0] if command.split() else ""
-    if not name or name == "PAIRSET":
+    if not name or name in _SECRET_COMMANDS:
         raise ControlError("この命令はここからは送りません"
                            "（組ませるのは csikit flash --pair-only）")
     prefix = _PREFIX[board.role]
@@ -91,6 +94,8 @@ def send(board: ports.Board, command: str,
             line = ports.read_line(s)
             if line.startswith(ack) or line.startswith(err):
                 return Reply(ok=line.startswith(ack), fields=dict(_FIELD.findall(line)))
+            if on_line is not None:
+                on_line(line)
     finally:
         s.close()
     raise ControlError(f"{board.port}（{board.role}）から {timeout_sec:.0f} 秒以内に"
@@ -104,10 +109,13 @@ def set_channel(rx: ports.Board, channel: int,
                 sleep: Callable[[float], None] = time.sleep) -> Reply:
     """受信機に ``CH <n>`` を送り、2 台のチャンネルを変える.
 
+    csi-node ならどの 1 台に送ってもよい（全機が了解したときだけ、全機が変わる）。
+
     Raises:
-        ControlError: 受信機でない・範囲外・応答が無い。
+        ControlError: 受信機・csi-node でない・範囲外・応答が無い。
     """
-    _need_role(rx, "rx")
+    if rx.role != "node":
+        _need_role(rx, "rx")
     if not CHANNEL_MIN <= channel <= CHANNEL_MAX:
         raise ControlError(f"チャンネルは {CHANNEL_MIN}〜{CHANNEL_MAX}: {channel}")
     return send(rx, f"CH {channel}", opener, clock, sleep)
@@ -134,10 +142,13 @@ def unpair(board: ports.Board,
            sleep: Callable[[float], None] = time.sleep) -> Reply:
     """``PAIRCLEAR`` を送り、組を消す（了解の後、M5Stack Basic は再起動する）.
 
+    csi-node には ``GROUPCLEAR`` を送り、グループの登録を消す。
+
     Raises:
         ControlError: 応答が無い。
     """
-    return send(board, "PAIRCLEAR", opener, clock, sleep)
+    command = "GROUPCLEAR" if board.role == "node" else "PAIRCLEAR"
+    return send(board, command, opener, clock, sleep)
 
 
 def _need_role(board: ports.Board, role: str) -> None:

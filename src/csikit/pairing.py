@@ -35,7 +35,7 @@ REBOOT_TIMEOUT_SEC = 40.0
 POLL_INTERVAL_SEC = 2.0  # 再起動を待つ間に WHO を試す間隔 [sec]
 _MAC = re.compile(r"^[0-9a-f]{12}$")
 _KEY = re.compile(r"^[0-9a-f]{32}$")
-_PREFIX = {"tx": "[tx]", "rx": "#"}  # 応答の行の始まり（送信機・受信機）
+_PREFIX = {"tx": "[tx]", "rx": "#", "node": "#"}  # 応答の行の始まり
 _REASON = re.compile(r"\breason=(\w+)")
 
 
@@ -85,9 +85,23 @@ def send_pairset(board: ports.Board, peer_mac: str, key: str,
     if board.paired is None:
         raise PairError(f"{board.port}（{board.role}）のファームは組の命令を知りません"
                         f"（fw={board.fw}）。uv run csikit flash で書き直してください")
-    line_text = pairset_command(peer_mac, key)
+    send_secret(board, pairset_command(peer_mac, key), opener, clock, sleep)
+
+
+def send_secret(board: ports.Board, line_text: str,
+                opener: ports.Opener = ports.open_no_reset,
+                clock: Callable[[], float] = time.monotonic,
+                sleep: Callable[[float], None] = time.sleep) -> None:
+    """鍵を含む命令（``PAIRSET``・``GROUPSET``）を 1 行送り、了解を待つ.
+
+    送った行も応答の行も、例外の文に含めない（鍵を含みうるため）。
+
+    Raises:
+        PairError: 断られた・時間内に了解が無い。
+    """
+    name = line_text.split()[0]
     prefix = _PREFIX[board.role]
-    ack, err = f"{prefix} ack cmd=PAIRSET", f"{prefix} err cmd=PAIRSET"
+    ack, err = f"{prefix} ack cmd={name}", f"{prefix} err cmd={name}"
     s = opener(board.port, board.baud)
     try:
         ports.flush_partial_line(s, sleep)
@@ -174,7 +188,7 @@ def wait_role(port: str, role: str,
               identify: Callable[[str], ports.Board | None] = ports.identify,
               clock: Callable[[], float] = time.monotonic,
               sleep: Callable[[float], None] = time.sleep) -> ports.Board:
-    """書き込み後の再起動を待ち、``port`` の M5Stack Basic が ``role`` として答えるのを確かめる.
+    """書き込み後の再起動を待ち、``port`` の基板が ``role``（tx/rx/node）として答えるのを確かめる.
 
     Raises:
         PairError: 時間内に答えない・役割が違う（送信機と受信機を逆のポートに書いた）。

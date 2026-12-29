@@ -10,15 +10,17 @@
 uv sync                                        # 依存
 uv run pytest -q && uv run ruff check . && uv run mypy src   # テスト・lint・型
 (cd firmware/csi-tx && pio run); (cd firmware/csi-rx && pio run)  # ファームのビルド（実機不要）
+(cd firmware/csi-node && pio run)              # 送受を兼ねる機（グループ用・v0.2.0 で開発中）
 uv run python scripts/make_dist.py             # 書き込み用の .bin を out/firmware/ に作る
 uv run csikit doctor                           # 実機の点検
 uv run csikit channel 6 / txpower 8 / unpair    # 受信機経由で 2 台に命令（src/csikit/control.py）
+uv run csikit flash --group / mesh status       # グループの登録・様子（src/csikit/group.py・mesh.py）
 ```
 
 ## Architecture
 
 ```
-firmware/         送信機（csi-tx）・受信機（csi-rx）・共有部品（shared）。命令と出力の形式は各 README
+firmware/         送信機（csi-tx）・受信機（csi-rx）・送受を兼ねる機（csi-node・ADR 0010）・共有部品（shared）。命令と出力の形式は各 README
 src/csikit/       PC 側。cli（入口）・ports（ポートと WHO）・pairing（PAIRSET）・control（CH・TXPS・PAIRCLEAR）・flash・doctor・io・meta ほか
 scripts/          記録・取り込み・圧縮・配布用 .bin の作成
 examples/meta/    メタデータの雛形と記入例（テストもここを読む）
@@ -35,7 +37,8 @@ docs/decisions/   設計判断の記録（ADR・書き換えない）
 ## Watch out for（このリポは push される＝外に出る）
 
 - **公開するキット。** 実機の MAC・BSSID・SSID・設置場所・記録（`data/`）を置かない。例はダミーの MAC（`02:00:00:00:00:xx`）を使う。記録をサンプルとして置くときは `scripts/mask_macs.py` で伏せた写しにする
-- **鍵をどこにも出さない。** 古いファームは知らない命令の行をそのまま返す。PAIRSET の行・応答を表示・例外・ログに含めない
+- **鍵をどこにも出さない。** 古いファームは知らない命令の行をそのまま返す。PAIRSET・GROUPSET の行・応答を表示・例外・ログに含めない。
+  グループの鍵の控え（置き場は `src/csikit/group.py` の先頭）も開いて見せない・リポに写さない
 - **ポートは `ports.open_no_reset` で開く**（開いてから RTS → DTR の順に下げる）。開く前に `dtr = False` を決めておく形は Linux で毎回再起動させる。再起動すると受信機は NTP の待ちで最大約 30 秒黙る
 - 実機で確かめていないことは README の「動作確認の状況」に「未確認」と書く
 - **命令の名前・出力・`doctor` の文言を変えたら、`docs/tutorial/` も直す**（初学者向けのチュートリアルが手順と画面の見本を引用している。ADR 0007）

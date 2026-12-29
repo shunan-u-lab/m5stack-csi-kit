@@ -8,6 +8,9 @@
     uv run csikit channel 6                  # 2 台のチャンネルを変える（再起動すると 11 に戻る）
     uv run csikit txpower 8                  # 送信機の出力を変える [dBm]（再起動すると既定に戻る）
     uv run csikit unpair                     # 組（相手の MAC と鍵）を消す（人に渡す前に）
+    uv run csikit flash --group              # 送受を兼ねるファームを全機に書き、グループに登録する
+    uv run csikit mesh status                # グループの全機が電波で見えるか
+    uv run csikit mesh role rx --port …      # その 1 台は電波を出さず、受けるだけにする
 
 ポートは指定しなければ ``WHO`` で探す。どの命令も受信機をリセットしない（record は ``--reset`` を
 付けたときだけリセットする）。record は残りの引数を scripts/capture_csi.py にそのまま渡す
@@ -25,7 +28,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from csikit import control, doctor, flash, meta, pairing, ports
+from csikit import control, doctor, flash, group, mesh, meta, pairing, ports
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 
@@ -51,6 +54,14 @@ def require_role(boards: Sequence[ports.Board], silent: dict[str, str], role: st
         CliError: 見つからない・2 台以上ある。
     """
     board = ports.pick_role(boards, role)
+    if board is None and role == "rx":
+        nodes = [b for b in boards if b.role == "node" and b.receives]
+        if len(nodes) == 1:
+            return nodes[0]
+        if nodes:
+            found = ", ".join(f"{b.port}={doctor.board_name(b)}" for b in nodes)
+            raise CliError(f"CSI を出力する機が {len(nodes)} 台あります（{found}）。"
+                           "--port で 1 台を指定してください")
     if board is None:
         n = sum(b.role == role for b in boards)
         name = "送信機" if role == "tx" else "受信機"
@@ -100,8 +111,53 @@ def confirm(text: str, assume_yes: bool) -> bool:
     return input(f"{text} [y/N] ").strip().lower() in ("y", "yes")
 
 
+def group_ports(args: argparse.Namespace) -> list[str]:
+    """グループにする基板のポート（指定が無ければ、M5Stack に見えるポートすべて）.
+
+    Raises:
+        CliError: 台数が足りない・同じポートが 2 回ある。
+    """
+    found: list[str] = args.ports or [p.device for p in ports.list_ports() if p.chip is not None]
+    if len(set(found)) != len(found):
+        raise CliError("--ports に同じポートが 2 回あります")
+    if not group.MIN_NODES <= len(found) <= group.MAX_NODES:
+        raise CliError(f"グループは {group.MIN_NODES}〜{group.MAX_NODES} 台です"
+                       f"（今は {len(found)} 台: {', '.join(found) or 'なし'}）")
+    return found
+
+
+def cmd_flash_group(args: argparse.Namespace) -> int:
+    """全機に csi-node を書き込み、グループに登録する."""
+    targets = group_ports(args)
+    if not args.pair_only:
+        esptool = flash.find_esptool()
+        image = flash.check_image(args.node_bin or flash.default_image("node"))
+        print(f"書き込む .bin: {image}")
+        print(f"書き込む先（{len(targets)} 台）: {', '.join(targets)}")
+        print("書き込むと、基板の元の中身・組・Wi-Fi の設定は消えます。"
+              "残すなら先に scripts/backup_flash.py で吸い出してください")
+        if not confirm("書き込みますか", args.yes):
+            print("やめました")
+            return 1
+        for port in targets:
+            flash.write_image(port, image, esptool)
+    boards = [pairing.wait_role(port, "node") for port in targets]
+    plan = group.plan(boards, new_key=args.new_key)
+    print(f"グループ {plan.gid} に {len(boards)} 台を登録しています（全機が再起動します）")
+    for b in group.register(boards, plan):
+        print(f"{doctor.board_name(b)}: {b.port}  mac={doctor.mac_text(b.mac)}  fw={b.fw}")
+    print(f"登録しました。鍵の控え: {group.store_path(plan.gid)}"
+          "（人に渡さない・リポジトリに入れない）")
+    print("次は uv run csikit mesh status")
+    return 0
+
+
 def cmd_flash(args: argparse.Namespace) -> int:
     """書き込んで組ませる."""
+    if args.group:
+        return cmd_flash_group(args)
+    if args.ports or args.node_bin or args.new_key:
+        raise CliError("--ports・--node-bin・--new-key は --group と一緒に使います")
     tx_port, rx_port = resolve_pair_ports(args)
     if not args.pair_only:
         esptool = flash.find_esptool()
@@ -133,14 +189,22 @@ REASON_HINTS = {
     "tx_nack": "送信機が断りました（範囲外など）。2 台とも元のままです",
     "lost_link": "新しい出力で送信機の電波が届かなかったので、送信機は元の出力に戻りました",
     "out_of_range": "値が受け付ける範囲の外です",
-    "no_key": "組が未設定です。uv run csikit flash --pair-only で組ませてください",
+    "no_key": "組が未設定です。uv run csikit flash --pair-only で組ませてください"
+              "（グループなら --group も付ける）",
+    "no_ack": "了解しない機があるので、全機とも元のチャンネルのままです。"
+              "その機の電源・距離を確かめてください",
+    "lost_nodes": "切り替えた後、合図の届かない機があります。"
+                  "見失った機は、仲間を探して後から追いつきます（最大 2 分ほど）。"
+                  "uv run csikit mesh status で確かめてください",
 }
 
 
 def refused(reply: control.Reply) -> str:
     """断られたときの文."""
     hint = REASON_HINTS.get(reply.reason, "")
-    return f"断られました（reason={reply.reason}）。{hint}"
+    missing = reply.fields.get("missing")
+    who = f"・足りない機番号 {missing}" if missing else ""
+    return f"断られました（reason={reply.reason}{who}）。{hint}"
 
 
 def receiver(port: str | None) -> ports.Board:
@@ -157,16 +221,63 @@ def receiver(port: str | None) -> ports.Board:
     return board
 
 
+def grouped_node(port: str | None) -> ports.Board | None:
+    """グループに登録済みの csi-node（ポートの指定が無ければ、最初に見つかった 1 台）."""
+    if port is not None:
+        found = [b] if (b := ports.identify(port)) is not None else []
+    else:
+        found, _ = ports.find_boards(ports.list_ports())
+    return next((b for b in found if b.role == "node" and b.paired), None)
+
+
+def cmd_mesh_status(args: argparse.Namespace) -> int:
+    """グループの全機が電波で見えるかを出す."""
+    board = grouped_node(args.port)
+    if board is None:
+        raise CliError("グループに登録した基板が見つかりません。"
+                       "uv run csikit doctor で確認してください")
+    st = mesh.status(board)
+    print(f"N{st.node}（{board.port}）から見たグループ {board.gid}: "
+          f"{sum(p.state == 'ok' for p in st.peers) + 1}/{st.nodes} 台・ch{st.channel}")
+    names = {"ok": "見える", "lost": "見失った", "never": "まだ見えない"}
+    for p in st.peers:
+        detail = ("" if p.state == "never" else
+                  f"  RSSI {p.rssi_dbm} dBm  欠け {p.loss_ratio:.1%}  合図 {p.heard_ms} ms 前")
+        print(f"  N{p.node}: {names.get(p.state, p.state)}{detail}")
+    if not st.complete:
+        print("見えない機は、電源・距離・登録（csikit doctor）を確かめてください", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_mesh_role(args: argparse.Namespace) -> int:
+    """1 台の役割（送受・送信だけ・受信だけ）を決める."""
+    board = ports.identify(args.port)
+    if board is None:
+        raise CliError(f"{args.port} が WHO に答えません。uv run csikit doctor で確認してください")
+    reply = mesh.set_duty(board, args.duty)
+    if not reply.ok:
+        print(refused(reply), file=sys.stderr)
+        return 1
+    print(f"{doctor.board_name(board)}（{args.port}）を {reply.fields.get('do')} にしました"
+          "（再起動しても残ります）")
+    return 0
+
+
 def cmd_channel(args: argparse.Namespace) -> int:
-    """2 台のチャンネルを変える."""
-    rx = receiver(args.port)
+    """2 台（グループなら全機）のチャンネルを変える."""
+    rx = grouped_node(args.port) or receiver(args.port)
     reply = control.set_channel(rx, args.channel)
     if not reply.ok:
         print(refused(reply), file=sys.stderr)
         return 1
-    print(f"チャンネルを {reply.fields.get('channel')} にしました（送信機も了解。"
+    agreed = f"全 {rx.nodes} 台が了解" if rx.role == "node" else "送信機も了解"
+    print(f"チャンネルを {reply.fields.get('channel')} にしました（{agreed}。"
           f"送り直し {int(reply.fields.get('attempts', '1')) - 1} 回）")
-    print(f"M5Stack Basic を再起動すると ch{control.HOME_CHANNEL} に戻ります")
+    if rx.role == "node":
+        print("全機が揃ったので、再起動してもこのチャンネルから始めます")
+    else:
+        print(f"M5Stack Basic を再起動すると ch{control.HOME_CHANNEL} に戻ります")
     return 0
 
 
@@ -190,9 +301,8 @@ def cmd_unpair(args: argparse.Namespace) -> int:
         raise CliError("WHO に答える M5Stack Basic が見つかりません。"
                        "uv run csikit doctor で確認してください")
     for b in boards:
-        name = "送信機（T1）" if b.role == "tx" else "受信機（R1）"
-        print(f"{name}: {b.port}  mac={doctor.mac_text(b.mac)}")
-    print("組（相手の MAC と鍵）を消します。消した後は、無線の命令を受け付けません")
+        print(f"{doctor.board_name(b)}: {b.port}  mac={doctor.mac_text(b.mac)}")
+    print("組・グループの登録（相手の MAC と鍵）を消します。消した後は、無線の命令を受け付けません")
     if not confirm("消しますか", args.yes):
         print("やめました")
         return 1
@@ -290,6 +400,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rx-bin", type=Path,
                    help=f"受信機の .bin（既定: {flash.default_image('rx')}）")
     p.add_argument("--pair-only", action="store_true", help="書き込まずに組ませ直す")
+    p.add_argument("--group", action="store_true",
+                   help="送受を兼ねる csi-node を全機に書き、グループに登録する（v0.2.0 で開発中）")
+    p.add_argument("--ports", nargs="+", metavar="PORT",
+                   help="--group の対象（既定: M5Stack に見えるポートすべて。機番号はこの順）")
+    p.add_argument("--node-bin", type=Path,
+                   help=f"--group の .bin（既定: {flash.default_image('node')}）")
+    p.add_argument("--new-key", action="store_true",
+                   help="--group で、番号と鍵を新しく作る（1 台失くした・控えが無いとき）")
     p.add_argument("--yes", action="store_true", help="書き込みの確認を聞かない")
     p.set_defaults(func=cmd_flash)
 
@@ -321,6 +439,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", help="受信機のポート（既定: WHO で探す）")
     p.set_defaults(func=cmd_txpower)
 
+    p = sub.add_parser("mesh", help="グループ（csi-node）の様子を見る・役割を決める")
+    mesh_sub = p.add_subparsers(dest="mesh_command", required=True)
+    m = mesh_sub.add_parser("status", help="グループの全機が電波で見えるか")
+    m.add_argument("--port", help="つないだ 1 台のポート（既定: WHO で探す）")
+    m.set_defaults(func=cmd_mesh_status)
+    m = mesh_sub.add_parser("role",
+                            help="1 台の役割を決める（both 送受・tx 送信だけ・rx 受信だけ）")
+    m.add_argument("duty", choices=mesh.DUTIES)
+    m.add_argument("--port", required=True, help="役割を変える 1 台のポート")
+    m.set_defaults(func=cmd_mesh_role)
+
     p = sub.add_parser("unpair", help="つながっている M5Stack Basic の組（相手の MAC と鍵）を消す")
     p.add_argument("--yes", action="store_true", help="確認を聞かない")
     p.set_defaults(func=cmd_unpair)
@@ -336,8 +465,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.rest = rest
     try:
         code: int = args.func(args)
-    except (CliError, control.ControlError, pairing.PairError, flash.FlashError,
-            FileNotFoundError, OSError) as e:
+    except (CliError, control.ControlError, pairing.PairError, group.GroupError,
+            flash.FlashError, FileNotFoundError, OSError) as e:
         print(f"エラー: {e}", file=sys.stderr)
         return 1
     return code

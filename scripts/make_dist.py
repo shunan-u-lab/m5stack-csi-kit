@@ -5,9 +5,10 @@ r"""PlatformIO のビルドから、書き込み用の 1 つにまとめた .bin
 
 作るもの（``out/firmware/``・git 管理外）:
 
-- ``csi-tx-m5stack-basic.bin``・``csi-rx-m5stack-basic.bin``: ブートローダ（0x1000）・
-  パーティション表（0x8000）・boot_app0（0xe000）・本体（0x10000）をまとめたもの。先頭（0x0）に書く
-- ``SHA256SUMS``: 上の 2 つの sha256（リリースに添える）
+- ``csi-tx-m5stack-basic.bin``・``csi-rx-m5stack-basic.bin``・``csi-node-m5stack-basic.bin``:
+  ブートローダ（0x1000）・パーティション表（0x8000）・boot_app0（0xe000）・本体（0x10000）を
+  まとめたもの。先頭（0x0）に書く
+- ``SHA256SUMS``: 上の 3 つの sha256（リリースに添える）
 
 失敗時の挙動: ビルドの出力・boot_app0・esptool が見つからない、esptool が失敗したときは、
 理由を表示して終了コード 1 で終わる（途中まで作ったファイルは残さない）。
@@ -29,7 +30,8 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from csikit import flash  # noqa: E402
 
-FIRMWARE_DIRS = {"tx": REPO_ROOT / "firmware" / "csi-tx", "rx": REPO_ROOT / "firmware" / "csi-rx"}
+FIRMWARE_DIRS = {"tx": REPO_ROOT / "firmware" / "csi-tx", "rx": REPO_ROOT / "firmware" / "csi-rx",
+                 "node": REPO_ROOT / "firmware" / "csi-node"}
 # 書く位置（Arduino-ESP32 2.0.x の既定のパーティション表。PlatformIO の書き込みと同じ）
 OFFSETS = (("0x1000", "bootloader.bin"), ("0x8000", "partitions.bin"),
            ("0xe000", "boot_app0.bin"), ("0x10000", "firmware.bin"))
@@ -80,7 +82,7 @@ def sha256(path: Path) -> str:
 
 def make(out_dir: Path, core_dir: Path, esptool: str,
          run: Callable[[Sequence[str], Path | None], int]) -> list[Path]:
-    """2 つの .bin と SHA256SUMS を作る.
+    """役割ごとの .bin と SHA256SUMS を作る.
 
     Raises:
         FileNotFoundError: 部品が無い。
@@ -89,7 +91,7 @@ def make(out_dir: Path, core_dir: Path, esptool: str,
     out_dir.mkdir(parents=True, exist_ok=True)
     made: list[Path] = []
     try:
-        for role in ("tx", "rx"):
+        for role in FIRMWARE_DIRS:
             out = flash.default_image(role, out_dir)
             code = run(merge_command(esptool, out, parts(role, core_dir)), None)
             if code != 0 or not out.is_file():
