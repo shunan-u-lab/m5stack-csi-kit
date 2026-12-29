@@ -100,6 +100,18 @@ constexpr uint32_t ACK_REPEAT = 3;
 constexpr uint32_t ACK_INTERVAL_MS = 5;
 // 送信間隔 [ms]。10 ms = 100 Hz
 constexpr uint32_t SEND_INTERVAL_MS = 10;
+// 試験用: 送信の回数をシリアルの RATE <Hz> で変えられるようにするか（1 = する。docs/decisions/0010 の段階 0）。
+// 既定は 0 で、普段のビルドには入らない。回数は再起動で 100 Hz に戻る
+#ifndef CSI_RATE_TEST
+#define CSI_RATE_TEST 0
+#endif
+#if CSI_RATE_TEST
+constexpr long RATE_MIN_HZ = 10;
+constexpr long RATE_MAX_HZ = 500;  // 間隔 2 ms。FreeRTOS の 1 tick（1 ms）より長く保つ
+constexpr uint32_t US_PER_SEC = 1000000;
+constexpr uint32_t US_PER_TICK = 1000;  // 1 tick = 1 ms（CONFIG_FREERTOS_HZ=1000）
+static uint32_t g_send_interval_us = SEND_INTERVAL_MS * 1000;  // 今の送信間隔 [µs]（loop だけが読み書き）
+#endif
 // 物理層レート。802.11n MCS0・通常 GI。受信側で HT-LTF まで CSI が取れる
 constexpr wifi_phy_rate_t PHY_RATE = WIFI_PHY_RATE_MCS0_LGI;
 // 状況報告の間隔 [ms]
@@ -653,6 +665,18 @@ static void handle_command(char *line) {
     Serial.flush();
     delay(REBOOT_DELAY_MS);
     ESP.restart();
+#if CSI_RATE_TEST
+  } else if (strncmp(line, "RATE ", 5) == 0) {
+    char *end = nullptr;
+    const long hz = strtol(line + 5, &end, 10);
+    if (end == line + 5 || *end != '\0' || hz < RATE_MIN_HZ || hz > RATE_MAX_HZ) {
+      Serial.printf("[tx] err cmd=RATE reason=out_of_range\n");
+    } else {
+      g_send_interval_us = US_PER_SEC / static_cast<uint32_t>(hz);
+      Serial.printf("[tx] ack cmd=RATE hz=%ld interval_us=%lu\n", hz,
+                    (unsigned long)g_send_interval_us);
+    }
+#endif
   } else if (strcmp(line, "WDTTEST") == 0) {
     Serial.printf("[tx] wdt_test block_ms=%lu (watchdog=%s)\n", (unsigned long)WDT_TEST_BLOCK_MS,
                   csi_boot::watchdog_on() ? "on" : "off");
@@ -751,7 +775,15 @@ void loop() {
   static uint32_t s_last_report_ms = millis();
   static uint32_t s_seq_at_report = 0;
 
+#if CSI_RATE_TEST
+  // 1 ms に満たない端数を次に繰り越し、平均の回数を合わせる（400 Hz なら 2 ms と 3 ms が交互）
+  static uint32_t s_carry_us = 0;
+  s_carry_us += g_send_interval_us;
+  vTaskDelayUntil(&s_last_wake, s_carry_us / US_PER_TICK);
+  s_carry_us %= US_PER_TICK;
+#else
   vTaskDelayUntil(&s_last_wake, pdMS_TO_TICKS(SEND_INTERVAL_MS));
+#endif
 
   CsiTxPayload payload = {};
   payload.magic = PAYLOAD_MAGIC;

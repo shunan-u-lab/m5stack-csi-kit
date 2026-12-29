@@ -654,6 +654,14 @@ constexpr uint32_t LED_NO_SYNC_MS = 1500;
 // ---- 出力の振り分け: # 行はシリアルと SD（セッション中）の両方へ ----------------------
 // SD のファイルを PC へ送る間は、シリアルへの CSI 行と # 行を止める（送っている中身と混ざらないように）
 static volatile bool g_serial_paused = false;
+// 試験用: SERIALCSI OFF で CSI 行のシリアルへの出力だけを止め、SD だけの限界を測る（1 = 命令を入れる。
+// docs/decisions/0010 の段階 0）。既定は 0 で、普段のビルドには入らない。再起動で出力に戻る
+#ifndef CSI_RATE_TEST
+#define CSI_RATE_TEST 0
+#endif
+#if CSI_RATE_TEST
+static volatile bool g_serial_csi_off = false;
+#endif
 constexpr size_t LOG_LINE_MAX = 640;  // log_printf の 1 行の最大 [byte]
 
 static void note_write(const char *s, size_t n) {
@@ -979,7 +987,15 @@ static void writer_task(void *arg) {
       g_last_seq_out = seq_out;
       g_last_rx_us = rec.rx_us;
     }
+#if CSI_RATE_TEST && CSI_SD
+    if (g_serial_csi_off) {
+      sd_log::append(line, static_cast<size_t>(pos));
+    } else {
+      note_write(line, static_cast<size_t>(pos));
+    }
+#else
     note_write(line, static_cast<size_t>(pos));
+#endif
     g_written++;
   }
 }
@@ -2539,6 +2555,11 @@ static void handle_command(char *line) {
     Serial.flush();
     delay(REBOOT_DELAY_MS);
     ESP.restart();
+#if CSI_RATE_TEST
+  } else if (strcmp(line, "SERIALCSI ON") == 0 || strcmp(line, "SERIALCSI OFF") == 0) {
+    g_serial_csi_off = strcmp(line, "SERIALCSI OFF") == 0;
+    note_printf("# ack cmd=SERIALCSI on=%d\n", g_serial_csi_off ? 0 : 1);
+#endif
   } else if (strcmp(line, "WDTTEST") == 0) {
     note_printf("# wdt_test block_ms=%lu watchdog=%s\n", (unsigned long)WDT_TEST_BLOCK_MS,
                   csi_boot::watchdog_on() ? "on" : "off");
