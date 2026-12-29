@@ -2,7 +2,7 @@
 
 **開発中（`v0.2.0`）。** 全機が 100 Hz で電波を出しながら、グループの他の機の電波を受けて CSI を出します。
 どの 1 台で操作しても、全機の SD の記録が同時に始まり・止まり・印が付きます。
-設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 2 までです。
+設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 3-1（帳簿と `csikit merge`）までです。
 1 対 1 で使うなら、今までどおり [csi-tx](../csi-tx/README.md)・[csi-rx](../csi-rx/README.md) を使ってください。両者は混ぜて使えません。
 
 ## 使い方
@@ -19,6 +19,8 @@ uv run csikit mesh stop                           # 全機の SD の記録を止
 uv run csikit record --port /dev/ttyACM0 --duration 60 --label empty   # USB に記録し、全機の SD も始めて止める（--no-sd で USB だけ）
 uv run python scripts/sd_fetch.py --port /dev/ttyACM0 --label empty get --all   # 1 台ずつ SD から取り込む
 uv run csikit mesh check data/raw/<記録>.csv …    # 無い行の理由を数える
+uv run csikit merge                               # まとめられる記録（sid）の一覧
+uv run csikit merge <sid>                         # 全機のファイルを、時計を合わせて 1 つの表にまとめ、照合する
 uv run csikit unpair                              # 登録（鍵）を消す（人に渡す前に）
 ```
 
@@ -53,10 +55,27 @@ SD のファイルは詰めた形式（`S0001.csb`。CSV の約 45 %）で、`sd
 | 表示 | 意味 |
 |---|---|
 | 行 | CSI の行がある |
-| 受けた印が無い | 電波で届かなかった（送っていない場合も含む。区別は段階 3） |
+| 受けた印が無い | 電波で届かなかった（送っていない場合も含む。`merge` は区別する） |
 | 省いた | 受けたが、保存を省く段の決まりで書いていない |
 | 失った | 受けて残す番なのに行が無い（基板の中・SD・USB で失った） |
 | 記録が途切れた間 | SD の失敗からの立て直し・再起動の間 |
+
+### 全機の記録を 1 つにまとめる（`csikit merge`）
+
+`sd_fetch.py` で全機の SD を取り込んでから使います（USB だけに記録した機は、その記録を使います）。
+`data/processed/<sid>.merged.parquet` に全機の行を時刻の順に書き、同じ名前の `.txt` に報告を残します。元の記録は変えません。
+
+- **時計:** 同じ 1 発の電波を受けた 2 機の受信時刻を比べて合わせます。**3 台以上が要ります。** 2 台だけの記録は、開始の合図で大まかに（数十 ms ずれうる）合わせます
+- **照合:** 送った機 → 受けた機ごとに、送る番が来た連番すべてを、行がある・届かない・送っていない・省いた・失った・記録が途切れていた に分けます。
+  「説明のつかない差」が 0 なら、無い行の理由がすべて分かっています（0 でなければ終了コード 1）
+- **ファイルの無い機:** 他の機の控えから、何行書いていたかを出します（CSI は戻りません）
+- 停止が遅れて届いた機の余分な行は、表に入れません
+
+```python
+from csikit import merge
+cap = merge.load_path("data/processed/<sid>.merged.parquet", tx=1, rx=2)   # N1 が送り N2 が受けた分
+cap.time_sec   # 記録の始まりからの時刻。どの経路でも同じ時計
+```
 
 ## 命令（921600 bps・応答は `#` 行）
 
@@ -91,6 +110,8 @@ CSI の行は [csi-rx](../csi-rx/README.md) の `format=3` と同じです。`<t
 | `# send` | 自分が送った連番 `seq`・起動回数 `boot`・送信の失敗 |
 | `# peer` | 送った機ごとの `rate_hz`・`missing`（欠けた連番）・`boot`・`rssi_dbm` |
 | `# rxlist` | 受信の一覧。`node` の `boot` の、連番 `base` から 128 発を受けたか（1 発 1 ビット。小さい番号が各バイトの下の桁） |
+| `# txlist` | 送信の一覧。自分の連番 `base` から 128 発を送れたか（形は `# rxlist` と同じ） |
+| `# ledger` | 帳簿。`node` が送った連番・書いた行・失った行・機ごとの受けた数の累計。`via=self` は自分の分（1 秒ごと）、`via=air` は合図で聞いた他の機の控え（5 秒ごと）。記録中だけ |
 | `# clock` | 受信時刻 `rx_us` と日時 `unix_ms` の対応（日時を知っているとき） |
 | `# sdstat`・`# sdrows` | SD に書いた量・行・失った行（記録中） |
 
@@ -109,10 +130,10 @@ CSI の行は [csi-rx](../csi-rx/README.md) の `format=3` と同じです。`<t
 
 ## まだ無いもの
 
-送る順番・時計合わせ・一覧の電波での配布（段階 3）。
+送る順番・全機共通の時計（`round`）・一覧の電波での配布（段階 3-2〜3-4）。
 
 ## 動作確認の状況
 
-M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)）。
+M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)・[段階 3-1](../../docs/test-log/2026-12-29-stage3-ledger-merge.md)）。
 **未確認:** `STARTING`・`SAVING` の見え方、電源を切る・カードを抜く・部屋の外へ持ち出す、NTP、
 4 台以上、1 時間以上の連続、USB につながない機、Windows・Mac。

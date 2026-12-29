@@ -14,7 +14,9 @@ csi-node は「どの機の何番目を受けたか」を、CSI を省いた分�
 lost は、記録の中の計数（キュー・SD のバッファのあふれ・連番の対応が取れなかった数）で説明できる分を
 引き、
 残りを ``unexplained`` とする。端（最初の行・一覧より前と、最後の行・一覧より後）は数えない。
-USB の記録では、転送で壊れて PC が捨てた行（``# summary`` の ``bad_crc`` など）も説明に数える。
+USB の記録では、基板が書き出した行の数（``# stats`` の ``written``）と届いた行の数の差
+（転送が一瞬止まると、続いた行がまとめて消える）と、転送で壊れて PC が捨てた行
+（``# summary`` の ``bad_crc`` など）も説明に数える。
 一覧の行も USB で壊れうるので、「一覧に無い」行のある区切り 1 つにつき、壊れた行 1 つを充てる。
 """
 
@@ -35,6 +37,7 @@ _SESSION = re.compile(r"# mesh session sid=([0-9a-f]{8}) .*?\bnode=(\d+)")
 _KV = re.compile(r"(\w+)=(\S+)")
 _RXLIST = re.compile(r"# rxlist node=\d+ boot=\d+ base=\d+ bits=[0-9a-f]{32}\s*")
 _CSI_TX, _CSI_SEQ = 2, 3  # format=3 の列
+USB_ROWS = "usb_rows"  # 計数の名前: 基板が USB に書き出したのに、PC に届かなかった行
 
 
 @dataclass
@@ -72,10 +75,11 @@ class Audit:
     @property
     def unexplained(self) -> int:
         """計数で説明のつかない、失った行・一覧に無い行の数."""
-        drops = sum(self.counted_drops.values())
+        drops = sum(v for k, v in self.counted_drops.items() if k != USB_ROWS)
+        lost = max(0, self.lost - self.counted_drops.get(USB_ROWS, 0))
         if self.lost_lists is not None:
-            return max(0, self.lost + self.lost_lists - drops)
-        return max(0, self.lost - drops) + sum(p.unlisted for p in self.paths)
+            return max(0, lost + self.lost_lists - drops)
+        return max(0, lost - drops) + sum(p.unlisted for p in self.paths)
 
 
 def session_key(path: Path) -> tuple[str, ...]:
@@ -103,6 +107,22 @@ class _Counter:
         if self.last is not None:
             self.total += value - self.last if value >= self.last else value
         self.last = value
+
+
+class UsbRows:
+    """基板が USB に書き出した行の数と、届いた行の数の差を数える."""
+
+    def __init__(self) -> None:
+        """まだ何も届いていない状態で始める."""
+        self.arrived = 0  # 届いた CSI の行
+        self.lost = 0
+        self._last: tuple[int, int] | None = None  # 前の (written, arrived)
+
+    def stats(self, written: int) -> None:
+        """``# stats`` の累計を読む（減ったら基板の再起動とみて、そこから数え直す）."""
+        if self._last is not None and written >= self._last[0]:
+            self.lost += (written - self._last[0]) - (self.arrived - self._last[1])
+        self._last = (written, self.arrived)
 
 
 def _runs(seqs: Iterable[int]) -> list[set[int]]:
@@ -140,8 +160,10 @@ def audit(lines: Iterable[str], dest: str | None = None) -> Audit:
     where = dest
     usb_bad = 0
     queue, sd_lost, unmatched = _Counter(), _Counter(), _Counter()
+    usb = UsbRows()
     for line in lines:
         if line.startswith(io.RX_LINE_PREFIX):
+            usb.arrived += 1
             f = line.split(",", _CSI_SEQ + 1)
             if len(f) <= _CSI_SEQ + 1:
                 raise ValueError("CSI の行の形が違います")
@@ -175,6 +197,8 @@ def audit(lines: Iterable[str], dest: str | None = None) -> Audit:
         elif line.startswith("# stats") and {"seq_unmatched", "dropped"} <= set(kv):
             unmatched.feed(int(kv["seq_unmatched"]))
             queue.feed(int(kv["dropped"]))
+            if "written" in kv:
+                usb.stats(int(kv["written"]))
         elif line.startswith("# summary"):
             usb_bad = sum(int(kv.get(k, 0)) for k in ("bad_crc", "bad_format", "other"))
         elif line.startswith("# sdstat") and "rows_lost" in kv:
@@ -224,6 +248,7 @@ def audit(lines: Iterable[str], dest: str | None = None) -> Audit:
     drops = {"queue": queue.total, "seq_unmatched": unmatched.total}
     if where == "usb":
         drops["usb_bad_lines"] = usb_bad
+        drops[USB_ROWS] = max(0, usb.lost)
     else:
         drops["sd_buffer"] = sd_lost.total
     return Audit(paths=paths, counted_drops=drops,
