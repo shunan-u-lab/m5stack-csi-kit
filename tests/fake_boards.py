@@ -66,7 +66,7 @@ class FakeDevice:
         """WHO の応答の行."""
         auth = "on" if self.paired else "off_no_key"
         if self.role == "node":
-            return (f"# who role=node mac={self.mac} channel={self.channel} format=3 "
+            return (f"# who role=node mac={self.mac} channel={self.channel} format=4 "
                     f"tx_mac={self.peer} auth={auth} tx_power_dbm=19.50 fw={self.fw} "
                     f"paired={int(self.paired)} gid={self.gid} node={self.node} "
                     f"nodes={len(self.members)} roster=1 boot={self.boot} boots=1 do={self.duty} "

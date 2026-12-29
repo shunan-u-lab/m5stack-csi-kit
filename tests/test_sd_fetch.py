@@ -506,17 +506,18 @@ def csb(node: int, rows: int = 50) -> bytes:
         return body + packed.crc16(body).to_bytes(2, "little")
 
     def row(i: int) -> bytes:
-        body = packed._ROW.pack(packed.REC_ROW, 2, -40, -96, packed.FLAG_SEQ_KNOWN, i * 10_000,
-                                9, i, bytes(128), 0)[:-packed.CRC_LEN]
+        body = packed._ROWS[2].pack(packed.REC_ROW, 2, -40, -96, packed.FLAG_SEQ_KNOWN,
+                                    i * 10_000, 9, i, 0, bytes(128), 0)[:-packed.CRC_LEN]
         return body + packed.crc16(body).to_bytes(2, "little")
 
     def block(number: int, payload: bytes, n: int) -> bytes:
-        head = packed._HEADER.pack(packed.MAGIC, packed.VERSION, node, len(payload), int(SID, 16),
-                                   9, number, 11, 0, 1, 0, 0, 0, 0, 0, n, 0)[:-packed.CRC_LEN]
+        head = packed._HEADER.pack(packed.MAGIC, packed.VERSIONS[-1], node, len(payload),
+                                   int(SID, 16), 9, number, 11, 0, 1, 0, 0, 0, 0, 0,
+                                   n, 0)[:-packed.CRC_LEN]
         return head + packed.crc16(head).to_bytes(2, "little") + payload
 
     header = b"".join(text(s) for s in (
-        "# capture start=2027-01-15T14:00:00.250+09:00", "# CSI receiver format=3",
+        "# capture start=2027-01-15T14:00:00.250+09:00", "# CSI receiver format=4",
         f"# mac=0200000000{node:02d} channel=11 tx_mac=020000000002 fw=0115-abcdef0",
         f"# group gid=9c41 node={node} nodes=2 step=1", "# tx id=2 mac=020000000002 name=N2",
         f"# mesh session sid={SID} gid=9c41 node={node} mac=0200000000{node:02d} boot=9"))

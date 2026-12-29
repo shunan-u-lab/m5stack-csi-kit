@@ -68,10 +68,11 @@ int main(int argc, char **argv) {
       r.tx = 2 + i % 2;
       r.rssi_dbm = -40;
       r.noise_floor_dbm = -96;
-      r.flags = i == 5 ? 0 : FLAG_SEQ_KNOWN;
+      r.flags = i == 5 ? 0 : i == 6 ? FLAG_SEQ_KNOWN : FLAG_SEQ_KNOWN | FLAG_ROUND_KNOWN;
       r.rx_us = 1000 + 10000 * i;
       r.tx_boot = 9;
       r.seq = i;
+      r.round = 70000 + i;
       for (size_t k = 0; k < ROW_CSI_BYTES; k++) r.csi[k] = static_cast<int8_t>(i + k);
       const Radio radio = {static_cast<uint8_t>(i < 50 ? 11 : 6), 0, 1, 0, 0, 0, 0};
       if (!b.add_row(r, radio)) { emit(); b.add_row(r, radio); }
@@ -123,7 +124,7 @@ def test_window_closes_at_multiples_of_128(core: Path) -> None:
 
 
 def test_unpack_gives_serial_lines(blob: bytes) -> None:
-    """展開した行は format=3 としてそのまま読め、順番も値も元と同じ."""
+    """展開した行は format=4 としてそのまま読め、順番も値も元と同じ."""
     st = packed.Stats()
     got = list(packed.lines(blob, st))
     assert got[0].startswith("# tx id=2") and not st.damaged and not st.truncated
@@ -133,6 +134,21 @@ def test_unpack_gives_serial_lines(blob: bytes) -> None:
     assert rows[1].tx == io.colon_mac(M3) and rows[1].rssi_dbm == -40
     assert (rows[49].channel, rows[50].channel) == (11, 6)
     assert rows[3].raw[0] == 3 and rows[3].rx_us == 31000
+    assert [(r.tx_boot, r.round) for r in rows[4:8]] == [
+        (9, 70004), (None, io.ROUND_UNKNOWN), (9, io.ROUND_UNKNOWN), (9, 70007)]
+
+
+def test_version_1_blocks_still_unpack() -> None:
+    """一巡の番号の無い版（段階 3-1 まで）の .csb も、もとのとおり format=3 の行に戻る."""
+    row = packed._ROWS[1].pack(packed.REC_ROW, 2, -40, -96, packed.FLAG_SEQ_KNOWN, 1000, 9, 7,
+                               bytes(128), 0)[:-packed.CRC_LEN]
+    row += packed.crc16(row).to_bytes(2, "little")
+    head = packed._HEADER.pack(packed.MAGIC, 1, 1, len(row), 1, 9, 0, 11, 0, 1, 0, 0, 0, 0, 0, 1,
+                               0)[:-packed.CRC_LEN]
+    line, = packed.lines(head + packed.crc16(head).to_bytes(2, "little") + row)
+    assert line.count(",") == io.RX_N_FIELDS_V3 - 1
+    rec = io.parse_rx_line(line)
+    assert (rec.seq, rec.tx_boot, rec.round) == (7, None, io.ROUND_UNKNOWN)
 
 
 def test_broken_row_loses_only_that_row(blob: bytes) -> None:
@@ -189,6 +205,16 @@ def test_audit_classifies_every_number() -> None:
     assert (p.tx, p.missed, p.lost, p.unlisted) == (2, 2, 1, 0)
     assert p.skipped == sum(1 for s in range(110, 288) if s % 2 and s != 151)
     assert p.sent == 288 - 110 + 1
+
+
+def test_audit_uses_round_for_skipped_rows() -> None:
+    """一巡の番号があれば、省く段は番号で決まる（連番の偶奇とずれていてもよい）."""
+    heard = set(range(100, 200))
+    tail = ",11,0,1,0,0,0,0,0,htltf,128,00*0"
+    rows = [f"CSI,0,{M2},{s},9,{s + 51},-40,-96{tail}" for s in range(101, 200, 2) if s != 151]
+    lines = record([], heard, step=2)
+    p = reception.audit([*lines[:2], *rows, *lines[2:]]).paths[0]
+    assert (p.stored, p.lost, p.missed) == (49, 1, 0) and p.skipped == 49
 
 
 def test_audit_explains_losses_by_counters() -> None:

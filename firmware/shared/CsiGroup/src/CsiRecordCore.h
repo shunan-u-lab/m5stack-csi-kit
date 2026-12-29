@@ -47,7 +47,7 @@ inline uint16_t crc16(const uint8_t *data, size_t len) {
 // 途中が壊れても、次のブロックの目印（magic と見出しの検査値）から読み直せる。
 
 constexpr uint32_t BLOCK_MAGIC = 0x42495343;  // "CSIB"（リトルエンディアン）
-constexpr uint8_t BLOCK_VERSION = 1;
+constexpr uint8_t BLOCK_VERSION = 2;  // 1 = 一巡の番号（round）が無い（段階 3-1 まで）
 constexpr size_t BLOCK_MAX = 4096;  // 見出しを含む上限 [byte]
 constexpr size_t ROW_CSI_BYTES = 128;  // HT-LTF 64 サブキャリア × [虚部, 実部]
 constexpr size_t TEXT_MAX = 1024;      // # の行の上限 [byte]
@@ -55,6 +55,7 @@ constexpr uint8_t REC_ROW = 1;
 constexpr uint8_t REC_TEXT = 2;
 constexpr uint8_t FLAG_FIRST_WORD_INVALID = 1;
 constexpr uint8_t FLAG_SEQ_KNOWN = 2;
+constexpr uint8_t FLAG_ROUND_KNOWN = 4;  // 送った機と同じ時計で動いていた
 
 // 毎行ほぼ同じ値。変わったら新しいブロックにする
 struct __attribute__((packed)) Radio {
@@ -91,10 +92,11 @@ struct __attribute__((packed)) Row {
   uint32_t rx_us;
   uint32_t tx_boot;  // 送った機の起動回数
   uint32_t seq;
+  uint32_t round;    // 一巡の番号（全機共通。10 ms ごとに 1 進む）
   int8_t csi[ROW_CSI_BYTES];
   uint16_t crc;
 };
-static_assert(sizeof(Row) == 147, "Row");
+static_assert(sizeof(Row) == 151, "Row");
 constexpr size_t TEXT_OVERHEAD = 5;  // 種類 1 + 長さ 2 + 検査値 2 [byte]
 
 class BlockBuilder {

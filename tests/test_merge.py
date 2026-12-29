@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import pyarrow.parquet as pq
 import pytest
 
 from csikit import cli, io, merge
@@ -15,6 +16,7 @@ SID = "7f3a91c2"
 PERIOD_US = 10_000  # 100 Hz
 START_US = 5_000_000  # 記録を始める時刻（真の時刻）[us]
 STOP_US = 35_000_000
+ROUND0 = 7001  # 真の時刻 0 の一巡の番号
 UNIX_MS = 1_800_000_000_000  # 真の時刻 0 の日時 [ms]
 
 
@@ -36,6 +38,7 @@ class Sim:
     events: list[tuple[float, str]] = field(default_factory=list)
     heard: dict[tuple[int, int], set[int]] = field(default_factory=dict)
     rows: int = 0
+    v4: bool = False  # 一巡の番号のある形（format=4）で書く
 
     def clock(self, t: float) -> int:
         """この機の受信時刻（32 bit で一周する）."""
@@ -48,7 +51,8 @@ class Sim:
     def csi(self, t: float, tx: int, seq: int) -> None:
         """CSI の 1 行."""
         raw = bytes((seq + tx + k) % 256 for k in range(128))
-        body = (f"CSI,{self.clock(t)},{mac(tx)},{seq},-40,-96,11,0,1,0,0,0,0,0,htltf,128,"
+        extra = f"{self.boot},{ROUND0 + int(t) // PERIOD_US}," if self.v4 else ""
+        body = (f"CSI,{self.clock(t)},{mac(tx)},{seq},{extra}-40,-96,11,0,1,0,0,0,0,0,htltf,128,"
                 f"{raw.hex()}")
         self.at(t, f"{body}*{zlib.crc32(body.encode()):08x}")
         self.rows += 1
@@ -105,6 +109,9 @@ class Plan:
     dropped: dict[int, int] = field(default_factory=dict)  # 受けた機 → 計数で説明できる分
     stop: dict[int, int] = field(default_factory=dict)  # 受けた機 → 停止が届いた時刻 [us]
     away: dict[int, tuple[int, int]] = field(default_factory=dict)  # 機 → 圏外にいた間 [us]
+    v4: bool = False
+    step: int = 1  # 保存を省く段（v4 のとき。一巡の番号で決める）
+    drift: dict[int, int] = field(default_factory=dict)  # 機 → 基板の共通の時計のずれ [us]
 
 
 def sent_at(plan: Plan, tx: int, seq: int) -> int:
@@ -122,7 +129,7 @@ def next_seq(plan: Plan, tx: int, t: int) -> int:
 def make(plan: Plan | None = None, nodes: int = 3) -> dict[int, Sim]:
     """全機が 100 Hz で送り合う 30 秒の記録."""
     plan = plan or Plan()
-    sims = {n: Sim(n, offset=n * 1_234_567_890, ppm=3.0 * n - 6, nodes=nodes)
+    sims = {n: Sim(n, offset=n * 1_234_567_890, ppm=3.0 * n - 6, nodes=nodes, v4=plan.v4)
             for n in range(1, nodes + 1)}
     for me in sims.values():
         stop = plan.stop.get(me.node, STOP_US)
@@ -140,11 +147,16 @@ def make(plan: Plan | None = None, nodes: int = 3) -> dict[int, Sim]:
                 if tx != me.node and seq in plan.missed.get((tx, me.node), ()):
                     continue
                 me.heard.setdefault((tx, 100), set()).add(seq)
+                if plan.v4 and (ROUND0 + t // PERIOD_US) % plan.step:
+                    continue
                 if tx != me.node and seq not in plan.lost.get((tx, me.node), ()):
                     me.csi(t, tx, seq)
         for s in range(START_US // 1_000_000 + 1, stop // 1_000_000 + 1):
             t = s * 1_000_000 - 1
             me.at(t, f"# clock rx_us={me.clock(t)} unix_ms={UNIX_MS + round(t / 1000)} source=ntp")
+            if plan.v4:
+                mesh = ROUND0 * PERIOD_US + t + plan.drift.get(me.node, 0)
+                me.at(t, f"# sync clock=0a0b0c01 mesh_us={mesh} rx_us={me.clock(t)} locked=1")
             me.ledger(t, dropped=plan.dropped.get(me.node, 0), tx_seq=next_seq(plan, me.node, t))
         me.lists(stop + 1)
         me.ticket(stop + 2, "stop")
@@ -211,6 +223,59 @@ def test_table_is_in_common_time(tmp_path: Path) -> None:
         merge.load_path(out, tx=2, rx=2)
     with pytest.raises(FileNotFoundError):
         merge.load_path(tmp_path / "none.parquet", tx=1, rx=2)
+
+
+def test_row_crossing_the_stop_is_not_missing(tmp_path: Path) -> None:
+    """停止の合図と入れ違いに書かれた 1 行は、ファイルに無い行に数えない."""
+    sims = make()
+    sims[2].csi(STOP_US + 3, 1, 3500)
+    sims[2].events = [(t, x.replace(f"rows={sims[2].rows - 1} ", f"rows={sims[2].rows} ")
+                       if x.startswith("# sd stop") else x) for t, x in sims[2].events]
+    for sim in sims.values():
+        sim.save(tmp_path)
+    m = run(tmp_path)
+    node = next(n for n in m.nodes if n.node == 2)
+    assert (node.outside, node.short_rows, m.unexplained) == (1, 0, 0)
+
+
+def test_rounds_are_counted_and_saved(tmp_path: Path) -> None:
+    """一巡の番号で、全経路が揃った数・1 発も無い機・基板の時計のずれを数え、表にも残す."""
+    plan = Plan(missed={(1, 2): set(range(700, 720)), (3, 1): {900}, (3, 2): {900}},
+                v4=True, drift={2: 300})
+    for sim in make(plan).values():
+        sim.save(tmp_path)
+    m = run(tmp_path)
+    assert m.rounds is not None and m.unexplained == 0 and m.mesh_clocks == 1
+    assert (m.rounds.total - m.rounds.full, m.rounds.paths, m.rounds.twice) == (21, 6, 0)
+    assert m.rounds.silent == {1: 0, 2: 0, 3: 1}
+    assert m.drift_us is not None and m.drift_us[1] == pytest.approx(300, abs=3)
+    out = tmp_path / "x.merged.parquet"
+    merge.save(m, out)
+    t = pq.read_table(out, columns=["round", "tx", "seq", "tx_boot"]).to_pydict()
+    assert all(r == ROUND0 + s for r, s in zip(t["round"], t["seq"], strict=True))
+    assert set(t["tx_boot"]) == {100}
+    assert any("全 6 経路が揃った" in x for x in merge.report(m))
+
+
+def test_silent_node_is_left_out_of_rounds(tmp_path: Path) -> None:
+    """受けるだけの機があっても、送った機の経路だけで一巡の揃い方を数える."""
+    for sim in make(Plan(v4=True, unsent={3: set(range(4000))})).values():
+        sim.save(tmp_path)
+    m = run(tmp_path)
+    assert m.rounds is not None and m.rounds.paths == 4 and m.rounds.full == m.rounds.total
+    assert set(m.rounds.silent) == {1, 2}
+
+
+def test_rows_are_skipped_by_round(tmp_path: Path) -> None:
+    """1/2 に省いた記録でも、残した一巡には全経路が揃い、省いた分は失った行に数えない."""
+    sims = make(Plan(v4=True, step=2, lost={(1, 3): {1001}}, dropped={3: 1}))
+    for sim in sims.values():
+        sim.events = [(t, x.replace("sd_step=1", "sd_step=2")) for t, x in sim.events]
+        sim.save(tmp_path)
+    m = run(tmp_path)
+    assert m.rounds is not None and m.rounds.total - m.rounds.full == 1 and m.unexplained == 0
+    assert route(m, 1, 3).lost == 1
+    assert route(m, 1, 2).skipped == pytest.approx(route(m, 1, 2).stored, abs=1)
 
 
 def test_late_stop_is_trimmed(tmp_path: Path) -> None:

@@ -33,8 +33,8 @@ _WHO_TX = re.compile(r"\brole=tx\b.*?\bmac=([0-9A-Fa-f]{12})\b(?:.*?\brx_mac=([0
 _KEYED_HEX12 = re.compile(r"\b\w*(?:mac|peer)=([0-9A-Fa-f]{12})(?![0-9A-Fa-f])")
 _WIFI = re.compile(r"\bb?ssid", re.IGNORECASE)
 _CSI_PREFIX = "CSI,"
-_CSI_TX_FIELD = 2  # format=3 の送信元の MAC の列（CSI,rx_us,tx,…）
-_CSI_FIELDS_V3 = 17  # format=3 の列の数
+_CSI_TX_FIELD = 2  # format=3・4 の送信元の MAC の列（CSI,rx_us,tx,…）
+_CSI_FIELDS_TX = (17, 19)  # 送信元の列がある形式（format=3・4）の列の数
 
 
 class MaskError(RuntimeError):
@@ -78,7 +78,7 @@ def build_mapping(lines: Iterable[str]) -> dict[str, str]:
     for line in lines:
         if line.startswith(_CSI_PREFIX):
             fields = line.split(",")
-            if len(fields) == _CSI_FIELDS_V3:
+            if len(fields) in _CSI_FIELDS_TX:
                 first_tx = DUMMY_TX not in mapping.values()  # 最初の送信元を送信機とみなす
                 assign(fields[_CSI_TX_FIELD], DUMMY_TX if first_tx else None)
             continue
@@ -124,7 +124,7 @@ def mask_csi_line(line: str, mapping: dict[str, str]) -> str:
     if not sep or zlib.crc32(body.encode("ascii", errors="replace")) != int(crc_hex or "-1", 16):
         raise MaskError("CRC の合わない CSI の行があります（元の記録が壊れている）")
     fields = body.split(",")
-    if len(fields) == _CSI_FIELDS_V3:
+    if len(fields) in _CSI_FIELDS_TX:
         fields[_CSI_TX_FIELD] = mapping.get(fields[_CSI_TX_FIELD].lower(), fields[_CSI_TX_FIELD])
     new_body = ",".join(fields)
     return f"{new_body}*{zlib.crc32(new_body.encode('ascii')):08x}"
@@ -145,6 +145,6 @@ def find_leaks(text: str) -> int:
     for line in text.splitlines():
         if line.startswith(_CSI_PREFIX):
             fields = line.split(",")
-            line = fields[_CSI_TX_FIELD] if len(fields) == _CSI_FIELDS_V3 else ""
+            line = fields[_CSI_TX_FIELD] if len(fields) in _CSI_FIELDS_TX else ""
         count += sum(not is_masked(m) for m in _COLON.findall(line) + _HEX12.findall(line))
     return count

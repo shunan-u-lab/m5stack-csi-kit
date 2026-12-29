@@ -22,6 +22,7 @@ USB の記録では、基板が書き出した行の数（``# stats`` の ``writ
 
 from __future__ import annotations
 
+import bisect
 import itertools
 import re
 from collections import defaultdict
@@ -36,7 +37,8 @@ HEADER_LINES = 60  # 見出しを探す行数（16 台の一覧が入る長さ�
 _SESSION = re.compile(r"# mesh session sid=([0-9a-f]{8}) .*?\bnode=(\d+)")
 _KV = re.compile(r"(\w+)=(\S+)")
 _RXLIST = re.compile(r"# rxlist node=\d+ boot=\d+ base=\d+ bits=[0-9a-f]{32}\s*")
-_CSI_TX, _CSI_SEQ = 2, 3  # format=3 の列
+# 列の位置（後ろの 2 つは format=4 だけ）
+_CSI_TX, _CSI_SEQ, _CSI_BOOT, _CSI_ROUND = 2, 3, 4, 5
 USB_ROWS = "usb_rows"  # 計数の名前: 基板が USB に書き出したのに、PC に届かなかった行
 
 
@@ -125,6 +127,31 @@ class UsbRows:
         self._last = (written, self.arrived)
 
 
+class Turns:
+    """連番 → 一巡の番号（行の無い連番は、前後の行から求める）.
+
+    送った機は一巡に 1 発送り、番を飛ばしたときだけ「番号 − 連番」が増える。前後の行の間にある連番の
+    番号は、その 2 つの差のどちらか（か間）になる。
+    """
+
+    def __init__(self, pairs: Iterable[tuple[int, int]]) -> None:
+        """Pairs は (連番, 一巡の番号)。番号の分からない行は入れない."""
+        known = dict(pairs)
+        self._seq = sorted(known)
+        self._diff = [known[s] - s for s in self._seq]
+
+    def skipped(self, seq: int, step: int) -> bool:
+        """段 step では残さない番だったか（番号が分からなければ、連番で決めた昔の決まり）."""
+        if step <= 1:
+            return False
+        if not self._seq:
+            return seq % step != 0
+        i = bisect.bisect_left(self._seq, seq)
+        lo = self._diff[max(0, i - 1)]
+        hi = self._diff[min(i, len(self._seq) - 1)]
+        return hi != lo or (seq + lo) % step != 0
+
+
 def _runs(seqs: Iterable[int]) -> list[set[int]]:
     """連番を、戻った所（送った機の再起動）で区切る."""
     runs: list[set[int]] = []
@@ -154,6 +181,8 @@ def audit(lines: Iterable[str], dest: str | None = None) -> Audit:
     interrupted: set[str] = set()  # 途切れた後、まだ行の来ていない送信元
     gaps: dict[str, list[tuple[int, int]]] = defaultdict(list)  # 途切れた前後の行の連番
     rows: dict[str, list[int]] = defaultdict(list)
+    # (送信元, 起動) → (連番, 一巡の番号)
+    turns: dict[tuple[str, int], list[tuple[int, int]]] = defaultdict(list)
     received: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
     listed_step: dict[tuple[int, int, int], int] = {}
     step = 1
@@ -164,7 +193,7 @@ def audit(lines: Iterable[str], dest: str | None = None) -> Audit:
     for line in lines:
         if line.startswith(io.RX_LINE_PREFIX):
             usb.arrived += 1
-            f = line.split(",", _CSI_SEQ + 1)
+            f = line.split(",", _CSI_ROUND + 1)
             if len(f) <= _CSI_SEQ + 1:
                 raise ValueError("CSI の行の形が違います")
             mac, seq = f[_CSI_TX], int(f[_CSI_SEQ])
@@ -173,6 +202,8 @@ def audit(lines: Iterable[str], dest: str | None = None) -> Audit:
                     interrupted.discard(mac)
                     gaps[mac].append((rows[mac][-1], seq))
                 rows[mac].append(seq)
+                if line.count(",") == io.RX_N_FIELDS_V4 - 1 and int(f[_CSI_ROUND]) >= 0:
+                    turns[mac, int(f[_CSI_BOOT])].append((seq, int(f[_CSI_ROUND])))
             continue
         if not line.startswith("# "):
             continue
@@ -220,6 +251,7 @@ def audit(lines: Iterable[str], dest: str | None = None) -> Audit:
         for boot, have in by_boot.items():
             p.boots += 1
             heard = windows.get(boot, set())
+            by_seq = Turns(turns.get((mac, boot), ()))
             listed = {base for tx, b, base in listed_step if (tx, b) == (p.tx, boot)}
             cut = [(lo, hi) for lo, hi in gaps[mac] if lo in have and hi in have]
             # 途切れた所にかかる区切りは、一覧ごと失われていることがある
@@ -240,7 +272,7 @@ def audit(lines: Iterable[str], dest: str | None = None) -> Audit:
                     p.gap += 1
                 elif s not in heard:
                     p.missed += 1
-                elif s % listed_step.get((p.tx, boot, window), 1):
+                elif by_seq.skipped(s, listed_step.get((p.tx, boot, window), 1)):
                     p.skipped += 1
                 else:
                     p.lost += 1

@@ -273,6 +273,19 @@ def test_parse_v3_reads_tx_and_section() -> None:
         io.parse_rx_line(bad)
 
 
+def test_parse_v4_adds_boot_and_round() -> None:
+    """Format=4 は、format=3 に送った機の起動回数と一巡の番号を足しただけで、ほかの値は同じ."""
+    raw = make_raw()[128:]
+    v3 = make_line_v3(100, raw, TX_S, "htltf", seq=7)
+    f = v3.rpartition("*")[0].split(",")
+    body = ",".join([*f[:4], "12", "3456", *f[4:]])
+    a, b = io.parse_rx_line(f"{body}*{zlib.crc32(body.encode()):08x}"), io.parse_rx_line(v3)
+    assert (a.tx_boot, a.round) == (12, 3456) and (b.tx_boot, b.round) == (None, io.ROUND_UNKNOWN)
+    assert (a.tx, a.seq, a.rssi_dbm, a.channel, a.section) == (b.tx, b.seq, b.rssi_dbm, b.channel,
+                                                               b.section)
+    np.testing.assert_array_equal(a.raw, b.raw)
+
+
 def test_v3_sections_match_v2_layout() -> None:
     """Format=3 の htltf / lltf の区間から、format=2 と同じ値が取り出せる."""
     raw = make_raw()

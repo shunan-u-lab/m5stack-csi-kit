@@ -339,7 +339,7 @@ def test_reset_capture_opens_normally(tmp_path: Path, monkeypatch: pytest.Monkey
 class FakeNodePort(FakeRx):
     """グループの機（MSTART・MSTOP・HEAD に答える）."""
 
-    WHO = b"# who role=node mac=020000000002 channel=11 format=3 paired=1 node=1 nodes=2"
+    WHO = b"# who role=node mac=020000000002 channel=11 format=4 paired=1 node=1 nodes=2"
 
     def __init__(self, start: bytes) -> None:
         """start: MSTART への応答."""
