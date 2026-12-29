@@ -25,6 +25,10 @@ pytestmark = pytest.mark.skipif(CXX is None, reason="g++ が無い")
 PROGRAM = r"""
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include "CsiRecordCore.h"
 using namespace csi_rec;
 
@@ -41,6 +45,9 @@ static uint32_t arg(char **argv, int i) { return strtoul(argv[i], nullptr, 10); 
 
 // newer <epoch> <by> <epoch> <by> | pack <行数> | window <連番>...
 int main(int argc, char **argv) {
+#ifdef _WIN32
+  _setmode(_fileno(stdout), _O_BINARY);  // 改行の変換で .csb が壊れないように
+#endif
   if (strcmp(argv[1], "newer") == 0) {
     RecState x, y;
     x.epoch = arg(argv, 2); x.by = arg(argv, 3); y.epoch = arg(argv, 4); y.by = arg(argv, 5);
@@ -239,6 +246,7 @@ def test_session_key_joins_split_files(tmp_path: Path) -> None:
     """SD の記録は sid と機番号でまとまり、USB の記録はファイルごと."""
     a, b, usb = tmp_path / "a.csv", tmp_path / "b.csv", tmp_path / "u.csv"
     for p, head in ((a, "# capture start=x"), (b, "# x"), (usb, "# capture start=x port=p0")):
-        p.write_text(f"{head}\n# mesh session sid=7f3a91c2 gid=9c41 node=3 mac={M3}\n")
+        p.write_text(f"{head}\n# mesh session sid=7f3a91c2 gid=9c41 node=3 mac={M3}\n",
+                     encoding="utf-8")
     assert reception.session_key(a) == reception.session_key(b) == ("7f3a91c2", "3")
     assert reception.session_key(usb) == (str(usb),)
