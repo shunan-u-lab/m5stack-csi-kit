@@ -232,6 +232,17 @@ def test_audit_of_usb_with_broken_list_line() -> None:
     assert reception.audit(rows).unexplained == 128
 
 
+def test_audit_of_usb_with_rows_lost_in_a_burst() -> None:
+    """USB の転送が止まって続けて消えた行は、基板が書き出した数との差で説明する."""
+    stat = "# stats dropped=0 seq_unmatched=0 written={}"
+    rows = record([s for s in range(100) if not 40 <= s < 49], set(range(100)))
+    rows = [x.replace("usb_step=4", "usb_step=1") for x in rows]
+    usb = ["# capture start=2027-01-01T00:00:00 port=p0", *rows[:2], stat.format(1000), *rows[2:]]
+    a = reception.audit([*usb, stat.format(1100), "# summary bad_crc=1"])
+    assert a.lost == 9 and a.counted_drops[reception.USB_ROWS] == 9 and a.unexplained == 0
+    assert reception.audit([*usb, stat.format(1091), "# summary bad_crc=1"]).unexplained == 8
+
+
 def test_audit_separates_interruption() -> None:
     """SD の立て直しの間に失った行と一覧は、説明のつかない差に入れない."""
     lines = [*record(list(range(200)), set(range(128))),  # 128〜 の一覧は失われた

@@ -1,0 +1,1073 @@
+"""同じ記録（sid）の全機のファイルを、時計を合わせて 1 つの表にし、帳簿を照合する（ADR 0010）.
+
+1. ``find``: 取り込んだ記録（.csv・.csv.zst）の見出しから、sid の同じファイルを集める
+2. ``read_node``: 1 台分のファイルを読む。途切れた所（SD の立て直し・再起動など）で「区間」に分ける
+3. ``align``: 同じ 1 発の電波（送った機・起動回数・連番）を受けた 2 機の時刻から、ずれを合わせる
+4. ``account``: 送った機 → 受けた機の経路ごとに、送った連番すべてを次のどれかに分ける
+
+- stored: CSI の行がある
+- skipped: 受けたが、保存を省く段の決まりで行にしなかった
+- lost: 受けて残す番なのに行が無い（基板の中・SD・USB で失った）。
+  記録の中の計数で説明できなければ unexplained
+- not_sent: 送った側が送れなかった（送信の一覧 ``# txlist`` に印が無い）
+- missed: 送ったが、届かなかった
+- cut: 記録が途切れる直前・直後で、受信の一覧ごと失った
+- gaps: 受けた機が記録していなかった間（理由ごと）
+- edge: 区間の端（前後 0.1 秒）。開始・停止の処理と重なるので、数えるだけにする
+
+共通の電波が無い機（2 台だけの記録など）は、開始の合図の時刻で大まかに合わせ、その旨を残す。
+帳簿の無い記録（段階 2 の版）も読めるが、送れなかった分は missed に入る
+（``tx_known`` が False）。
+
+失敗時の挙動: 壊れた行は捨てて数える。行が 1 つも無い・同じ機の USB と SD の記録が混ざるときは
+MergeError（理由つき）。
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import re
+import zlib
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+from numpy.typing import NDArray
+
+from csikit import io
+from csikit.reception import HEADER_LINES, USB_ROWS, WINDOW_LEN, UsbRows
+
+I64 = NDArray[np.int64]
+F64 = NDArray[np.float64]
+Mapping = Callable[[F64], F64]
+
+US_PER_SEC = 1_000_000
+SEND_INTERVAL_US = 10_000  # 100 Hz（受けた記録の無い端を延ばすときだけ使う）
+QUIET_US = US_PER_SEC  # 1 発も届かない時間がこれを超えたら、報告に書く [us]
+EDGE_US = 100_000  # 区間の端として数えない幅 [us]
+CUT_US = 3 * US_PER_SEC  # 途切れた所から、一覧を失っていても不思議のない幅 [us]
+HOLE_US = 3 * US_PER_SEC  # 1 秒ごとの行も無い時間がこれを超えたら、ファイルが欠けている [us]
+BIN_US = 10 * US_PER_SEC  # 時計のずれを求める 1 点の幅 [us]
+MIN_COMMON = 20  # 時計合わせに要る共通の電波の数
+OUTLIER_US = 200.0  # ずれの線からこれ以上離れた組は使わない [us]
+SLOPE_KNOTS = 6  # 端の外へ延ばすときの傾きに使う点の数
+PARQUET_SCHEMA = "1"  # 表の形の版
+CHUNK_ROWS = 65_536  # 表を書くときの 1 回分の行数
+WRAP = 2**32  # rx_us の一周 [us]
+_KV = re.compile(r"(\w+)=(\S+)")
+_LIST = re.compile(r"# [rt]xlist node=\d+ boot=\d+ base=\d+ bits=[0-9a-f]{32}\s*")
+_SID = re.compile(r"[0-9a-f]{8}")
+CAUSES = {"recover": "SD の立て直し", "resume": "再起動", "hole": "ファイルが無いか壊れている",
+          "late": "開始が遅れた", "end": "記録が終わっていた", "start": "開始し直し"}
+
+DROPS = {"queue": "基板のキューのあふれ", "seq_unmatched": "連番が分からない",
+         "sd_buffer": "SD のバッファのあふれ", "usb_bad_lines": "USB で壊れた行",
+         USB_ROWS: "USB で届かなかった行"}
+
+
+class MergeError(RuntimeError):
+    """記録をまとめられない（理由つき）."""
+
+
+# ---- 読む --------------------------------------------------------------------
+
+
+@dataclass
+class Part:
+    """1 台の記録の、途切れていない 1 区間."""
+
+    node: int
+    boot: int
+    source: str  # start・resume・recover・hole（前の区間から途切れた理由）
+    start: int | None = None  # 開始の合図 [us]（この機の受信時刻。一周を直した値）
+    stop: int | None = None
+    stop_by: int = 0
+    first: int | None = None  # 最初と最後に動いていたと分かる時刻 [us]
+    last: int | None = None
+
+    def alive(self, t: int) -> None:
+        """この時刻に記録していたことを残す."""
+        self.first = t if self.first is None else min(self.first, t)
+        self.last = t if self.last is None else max(self.last, t)
+
+
+@dataclass
+class Copy:
+    """帳簿の 1 行（自分の分か、他の機から聞いた控え）."""
+
+    node: int
+    boot: int
+    via: str
+    at: int | None  # 書いた機の受信時刻 [us]
+    values: dict[str, int]
+    heard: dict[int, int]
+    writer_boot: int = 0  # 書いた機の起動回数
+
+
+@dataclass
+class NodeLog:
+    """1 台分の記録."""
+
+    node: int
+    where: str  # sd・usb
+    files: list[str] = field(default_factory=list)
+    members: set[int] = field(default_factory=set)
+    parts: list[Part] = field(default_factory=list)
+    boots: I64 = field(default_factory=lambda: np.empty(0, np.int64))  # 受けた機の起動回数
+    rx: I64 = field(default_factory=lambda: np.empty(0, np.int64))  # 一周を直した受信時刻 [us]
+    rx_raw: I64 = field(default_factory=lambda: np.empty(0, np.int64))
+    tx: I64 = field(default_factory=lambda: np.empty(0, np.int64))
+    tx_boot: I64 = field(default_factory=lambda: np.empty(0, np.int64))
+    seq: I64 = field(default_factory=lambda: np.empty(0, np.int64))
+    rssi: I64 = field(default_factory=lambda: np.empty(0, np.int64))
+    noise: I64 = field(default_factory=lambda: np.empty(0, np.int64))
+    channel: I64 = field(default_factory=lambda: np.empty(0, np.int64))
+    csi: NDArray[np.int8] = field(default_factory=lambda: np.empty((0, 0), np.int8))
+    outside: int = 0  # 開始の前・停止の後の行（USB の記録）
+    bad_rows: int = 0  # 形か検査値の合わない行
+    damaged: bool = False  # 詰めた形式を戻すときに、失った所があった
+    drops: dict[str, int] = field(default_factory=dict)
+    lists: dict[tuple[int, int], dict[int, tuple[int, int]]] = field(
+        default_factory=lambda: defaultdict(dict))  # (送った機, 起動) → 区切り → (印, 段)
+    copies: list[Copy] = field(default_factory=list)
+    closed: dict[int, int] = field(default_factory=dict)  # 起動 → 閉じたときの行数（# sd stop）
+    marks: list[tuple[int, int | None, dict[str, str]]] = field(default_factory=list)
+    cancels: set[str] = field(default_factory=set)
+    clocks: list[tuple[int, int, int]] = field(default_factory=list)  # (起動, 受信時刻, 日時 [ms])
+
+    def written(self) -> dict[int, int]:
+        """起動ごとの、ファイルにある CSI の行の数."""
+        return {int(b): int((self.boots == b).sum()) for b in {p.boot for p in self.parts}}
+
+
+class _Total:
+    """累計の欄の、この記録の中で増えた分."""
+
+    def __init__(self) -> None:
+        self.last: dict[int, int] = {}
+        self.total = 0
+
+    def feed(self, boot: int, value: int, base: int | None = None) -> None:
+        prev = self.last.get(boot, base)
+        if prev is not None:
+            self.total += value - prev if value >= prev else value
+        self.last[boot] = value
+
+
+def session_of(path: Path) -> tuple[str, int, str] | None:
+    """見出しから (sid, 機番号, sd か usb) を読む（グループの記録でなければ None）."""
+    where = "sd"
+    with io.open_rx_text(path) as f:
+        for line in itertools.islice(f, HEADER_LINES):
+            if line.startswith("# capture start=") and " port=" in line:
+                where = "usb"
+            elif line.startswith("# mesh session"):
+                kv = dict(_KV.findall(line))
+                if _SID.fullmatch(kv.get("sid", "")) and kv.get("node", "").isdigit():
+                    return kv["sid"], int(kv["node"]), where
+    return None
+
+
+def find(folder: Path) -> dict[str, dict[tuple[int, str], list[Path]]]:
+    """フォルダの中の記録を、sid → (機番号, sd か usb) → ファイル（名前の順）に分ける."""
+    out: dict[str, dict[tuple[int, str], list[Path]]] = defaultdict(lambda: defaultdict(list))
+    paths = {p for suffix in io.RAW_SUFFIXES for p in folder.glob(f"*{suffix}")}
+    for path in sorted(paths, key=lambda p: p.name):
+        if (key := session_of(path)) is not None:
+            out[key[0]][key[1], key[2]].append(path)
+    return {sid: dict(nodes) for sid, nodes in out.items()}
+
+
+def choose(nodes: dict[tuple[int, str], list[Path]]) -> dict[int, list[Path]]:
+    """機ごとに使うファイルを選ぶ（SD の記録があれば SD。無ければ USB）."""
+    out = {n: paths for (n, where), paths in nodes.items() if where == "usb"}
+    out.update({n: paths for (n, where), paths in nodes.items() if where == "sd"})
+    return dict(sorted(out.items()))
+
+
+class _Reader:
+    """1 台分の行を順に読む（read_node の中身）."""
+
+    def __init__(self, sid: str, node: int, where: str) -> None:
+        self.sid, self.log = sid, NodeLog(node=node, where=where)
+        self.boot = 0
+        self.part: Part | None = None
+        self.active = False  # CSI の行を受け付ける
+        self.step = 1
+        self.now: dict[int, int] = {}  # 起動 → 最後の受信時刻 [us]（一周を直した値）
+        self.node_of: dict[str, int] = {}
+        self.cols: list[list[int]] = [[] for _ in range(8)]
+        self.csi = bytearray()
+        self.queue, self.buffer, self.unmatched = _Total(), _Total(), _Total()
+        self.usb = UsbRows()
+
+    def when(self, raw: int, advance: bool = False) -> int:
+        """rx_us を、起動の中で一周しない値にする."""
+        last = self.now.get(self.boot)
+        t = raw if last is None else last + (raw - last + WRAP // 2) % WRAP - WRAP // 2
+        if advance or last is None:
+            self.now[self.boot] = t
+        return t
+
+    def opt(self, kv: dict[str, str], advance: bool = False) -> int | None:
+        """行の rx_us を読む（分からなければ None）."""
+        raw = int(kv.get("rx_us", -1))
+        return self.when(raw, advance) if raw >= 0 else None
+
+    def open_part(self, source: str) -> Part:
+        self.part = Part(self.log.node, self.boot, source)
+        self.log.parts.append(self.part)
+        return self.part
+
+    def alive(self, t: int) -> None:
+        """記録していた時刻を足す。長く途切れていたら、区間を分ける."""
+        assert self.part is not None
+        if self.part.last is not None and t - self.part.last > HOLE_US:
+            self.open_part("hole")
+        self.part.alive(t)
+
+    def row(self, line: str) -> None:
+        self.usb.arrived += 1
+        if not self.node_of:  # 見出しが届く前の行（USB の記録の始め）
+            self.log.outside += 1
+            return
+        body, sep, crc = line.rstrip().rpartition("*")
+        f = body.split(",")
+        if (not sep or len(f) != io.RX_N_FIELDS_V3 or f[io.RX_FIELD_LTF_V3] != "htltf"
+                or f"{zlib.crc32(body.encode()):08x}" != crc or f[2] not in self.node_of):
+            self.log.bad_rows += 1
+            return
+        if not self.active or self.part is None:
+            self.log.outside += 1
+            return
+        t = self.when(int(f[1]), advance=True)
+        self.alive(t)
+        values = (self.boot, t, int(f[1]), self.node_of[f[2]], *map(int, f[3:7]))
+        for col, v in zip(self.cols, values, strict=True):
+            col.append(v)
+        self.csi += bytes.fromhex(f[-1])
+
+    def session(self, kv: dict[str, str]) -> None:
+        if kv["sid"] != self.sid:  # USB の記録に、別の記録が続いている
+            self.active, self.part = False, None
+            return
+        self.step = int(kv[f"{self.log.where}_step"])
+        source, boot = kv["source"], int(kv["boot"])
+        if source == "rotate" and self.part is not None and boot == self.boot:
+            return
+        # 切り替えの続きなのに前のファイルが無い
+        source = "hole" if source == "rotate" else source
+        self.boot = boot
+        self.open_part(source)
+        # 開始・再開の行は、合図（# ticket）の後から数える
+        self.active = source in ("recover", "hole")
+
+    def ledger(self, kv: dict[str, str]) -> None:
+        node, boot = int(kv["node"]), int(kv["boot"])
+        own = node == self.log.node
+        t = self.opt(kv, advance=own)
+        if own and t is not None and self.active:
+            self.alive(t)
+        values = {k: int(kv[k]) for k in ("tx_seq", "tx_fail", "rows", "rows_lost", "skipped",
+                                          "dropped")}
+        heard = {} if kv["heard"] == "-" else {
+            int(n): int(c) for n, c in (x.split(":") for x in kv["heard"].split(","))}
+        self.log.copies.append(Copy(node, boot, kv["via"], t, values, heard, self.boot))
+        if own:
+            self.queue.feed(boot, values["dropped"])
+            self.buffer.feed(boot, values["rows_lost"], base=0)
+
+    def note(self, line: str) -> None:
+        kv = dict(_KV.findall(line))
+        log = self.log
+        if line.startswith("# tx id="):
+            self.node_of[kv["mac"]] = int(kv["id"])
+            log.members.add(int(kv["id"]))
+        elif line.startswith("# mesh session"):
+            self.session(kv)
+        elif self.part is None:
+            return
+        elif line.startswith("# ticket ") and kv.get("sid") == self.sid:
+            t = self.opt(kv)
+            if kv["kind"] == "stop":
+                self.part.stop, self.part.stop_by, self.active = t, int(kv["by"]), False
+            else:
+                self.part.start, self.active = t, True
+        elif _LIST.fullmatch(line):
+            key = (int(kv["node"]), int(kv["boot"]))
+            bits = int.from_bytes(bytes.fromhex(kv["bits"]), "little")
+            old, step = log.lists[key].get(int(kv["base"]), (0, 1))
+            log.lists[key][int(kv["base"])] = (old | bits, max(step, self.step))
+        elif line.startswith("# ledger "):
+            self.ledger(kv)
+        elif line.startswith("# step dest=") and kv["dest"] == log.where:
+            self.step = int(kv["to"])
+        elif line.startswith("# stats"):
+            self.queue.feed(self.boot, int(kv["dropped"]))
+            self.unmatched.feed(self.boot, int(kv["seq_unmatched"]))
+            self.usb.stats(int(kv["written"]))
+        elif line.startswith("# sdstat"):
+            self.buffer.feed(self.boot, int(kv["rows_lost"]), base=0)
+        elif line.startswith("# clock "):
+            if (t := self.opt(kv, advance=True)) is not None:
+                log.clocks.append((self.boot, t, int(kv["unix_ms"])))
+                if self.active:
+                    self.alive(t)
+        elif line.startswith("# mark ev="):
+            log.marks.append((self.boot, self.opt(kv), kv))
+        elif line.startswith("# cancel ev="):
+            log.cancels.add(kv["target"])
+        elif line.startswith("# sd stop") and "rows" in kv and log.where == "sd":
+            log.closed[self.boot] = int(kv["rows"])
+
+    def feed(self, line: str) -> None:
+        """1 行を読む."""
+        if line.startswith(io.RX_LINE_PREFIX):
+            self.row(line)
+        elif line.startswith("# csb "):
+            kv = dict(_KV.findall(line))
+            self.log.bad_rows += int(kv["bad_rows"])
+            self.log.damaged |= any(int(kv[k]) for k in (
+                "bad_rows", "bad_blocks", "missing_blocks", "skipped_bytes"))
+        elif line.startswith("# summary"):
+            kv = dict(_KV.findall(line))
+            self.log.bad_rows += sum(int(kv.get(k, 0)) for k in ("bad_crc", "bad_format", "other"))
+        elif line.startswith("# "):
+            try:
+                self.note(line)
+            except (KeyError, ValueError):
+                self.log.damaged = True  # USB で壊れた # の行（検査値が無い）
+
+    def finish(self) -> NodeLog:
+        """配列にまとめ、送った機の起動回数を割り当てる."""
+        log = self.log
+        c = [np.array(x, dtype=np.int64) for x in self.cols]
+        log.boots, log.rx, log.rx_raw, log.tx, log.seq, log.rssi, log.noise, log.channel = c
+        log.csi = np.frombuffer(bytes(self.csi), np.int8).reshape(len(log.rx), -1) \
+            if len(log.rx) else log.csi
+        log.tx_boot = _tx_boots(log)
+        log.parts = [p for p in log.parts if p.first is not None or p.start is not None]
+        log.drops = {"queue": self.queue.total, "seq_unmatched": self.unmatched.total}
+        if log.where == "sd":
+            log.drops["sd_buffer"] = self.buffer.total
+        else:
+            log.drops["usb_bad_lines"] = log.bad_rows
+            log.drops[USB_ROWS] = max(0, self.usb.lost)
+        return log
+
+
+def _bits(windows: dict[int, tuple[int, int]]) -> I64:
+    """一覧で印の付いた連番（昇順）."""
+    if not windows:
+        return np.empty(0, np.int64)
+    bases = np.array(sorted(windows), np.int64)
+    raw = b"".join(windows[int(b)][0].to_bytes(WINDOW_LEN // 8, "little") for b in bases)
+    on = np.unpackbits(np.frombuffer(raw, np.uint8), bitorder="little").reshape(-1, WINDOW_LEN)
+    w, i = np.nonzero(on)
+    return np.asarray(bases[w] + i, np.int64)
+
+
+def _tx_boots(log: NodeLog) -> I64:
+    """送った機の起動回数（行に無い）を、受信の一覧と最も重なる起動にする（不明は 0）."""
+    out = np.zeros(len(log.rx), np.int64)
+    for tx in np.unique(log.tx):
+        known = {boot: _bits(w) for (n, boot), w in log.lists.items() if n == tx}
+        idx = np.nonzero((log.tx == tx) & (log.seq != io.SEQ_UNKNOWN))[0]
+        if not known or len(idx) == 0:
+            continue
+        cuts = np.nonzero(np.diff(log.seq[idx]) < 0)[0] + 1  # 連番が戻った所 = 送った機の再起動
+        for run in np.split(idx, cuts):
+            out[run] = max(known, key=lambda b: (int(np.isin(log.seq[run], known[b]).sum()), b))
+    return out
+
+
+def read_node(paths: Sequence[Path], sid: str) -> NodeLog:
+    """1 台分のファイル（記録の順）を読む.
+
+    Raises:
+        MergeError: 別の sid・別の機・USB と SD が混ざっている。
+        OSError: 読めない。
+    """
+    keys = {session_of(p) for p in paths}
+    key = keys.pop() if len(keys) == 1 else None
+    if key is None or key[0] != sid:
+        names = ', '.join(p.name for p in paths)
+        raise MergeError(f"同じ機・同じ sid の記録ではありません: {names}")
+    reader = _Reader(sid, key[1], key[2])
+    for path in paths:
+        reader.log.files.append(path.name)
+        with io.open_rx_text(path) as f:
+            for line in f:
+                reader.feed(line)
+    return reader.finish()
+
+
+# ---- 時計を合わせる -------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Link:
+    """2 つの起動の間の時計合わせの結果."""
+
+    node: int
+    boot: int
+    to_node: int
+    method: str  # packets = 共通の電波、ticket = 開始の合図（大まか）
+    common: int = 0  # 共通の電波の数
+    ppm: float = 0.0  # 進み方の差
+    p99_us: float = float("nan")  # 合わせるのに使わなかった電波で測った残りの誤差 [us]
+    max_us: float = float("nan")
+
+
+@dataclass
+class Timeline:
+    """全機の受信時刻を、基準の機の時刻に直す式."""
+
+    ref: tuple[int, int]
+    maps: dict[tuple[int, int], Mapping]
+    links: list[Link]
+    unlinked: list[tuple[int, int]]  # どうやっても合わせられなかった (機, 起動)
+
+
+def _interp(x: F64, kx: F64, ky: F64) -> F64:
+    """折れ線で補間し、端の外は端の近くの傾きで延ばす."""
+    y = np.interp(x, kx, ky)
+    if len(kx) < 2:
+        return np.asarray(y)
+    for side, k in ((x < kx[0], slice(0, SLOPE_KNOTS)), (x > kx[-1], slice(-SLOPE_KNOTS, None))):
+        if side.any():
+            edge = 0 if k.start == 0 else -1
+            slope = np.polyfit(kx[k] - kx[edge], ky[k], 1)[0]
+            y[side] = ky[edge] + slope * (x[side] - kx[edge])
+    return np.asarray(y)
+
+
+def _knots(x: F64, d: F64) -> tuple[F64, F64]:
+    """ずれ d を、BIN_US ごとの平均の点にする."""
+    b = ((x - x[0]) // BIN_US).astype(np.int64)
+    _, inv, n = np.unique(b, return_inverse=True, return_counts=True)
+    return np.bincount(inv, x) / n, np.bincount(inv, d) / n
+
+
+def fit(x: F64, y: F64) -> tuple[Mapping, float, float, float]:
+    """2 つの時計を並べ、x を y に直す式と、(進み方の差 [ppm], 99 % の誤差, 最大の誤差 [us]).
+
+    誤差は、偶数番の組で合わせて奇数番の組で測る。
+    """
+    order = np.argsort(x)
+    x, d = x[order], (y - x)[order]
+    base = float(np.median(d))
+    d = d - base
+    for _ in range(2):
+        keep = np.abs(d - _interp(x, *_knots(x, d))) < OUTLIER_US
+        if keep.sum() >= MIN_COMMON:
+            x, d = x[keep], d[keep]
+    kx, kd = _knots(x, d)
+    err = np.abs(d[1::2] - _interp(x[1::2], *_knots(x[::2], d[::2])))
+    ppm = float(np.polyfit(kx - kx[0], kd, 1)[0]) * US_PER_SEC if len(kx) > 1 else 0.0
+
+    def convert(t: F64) -> F64:
+        return np.asarray(t + base + _interp(t, kx, kd))
+
+    return convert, ppm, float(np.percentile(err, 99)), float(err.max())
+
+
+def _then(first: Mapping, second: Mapping) -> Mapping:
+    return lambda t: second(first(t))
+
+
+def _shift(offset: float) -> Mapping:
+    return lambda t: t + offset
+
+
+def align(logs: dict[int, NodeLog]) -> Timeline:
+    """全機の時計を、行の最も多い機の時計に合わせる（共通の電波の多い組からつなぐ）."""
+    seen: dict[tuple[int, int], dict[tuple[int, int], tuple[I64, I64]]] = {}
+    for n, log in logs.items():
+        for boot in {p.boot for p in log.parts}:
+            paths = {}
+            for tx in np.unique(log.tx):
+                for tb in np.unique(log.tx_boot[log.tx == tx]):
+                    m = (log.boots == boot) & (log.tx == tx) & (log.tx_boot == tb) \
+                        & (log.seq != io.SEQ_UNKNOWN)
+                    paths[int(tx), int(tb)] = np.unique(log.seq[m], return_index=True)[0], \
+                        log.rx[m][np.unique(log.seq[m], return_index=True)[1]]
+            seen[n, boot] = paths
+    ref = max(seen, key=lambda k: (sum(len(s) for s, _ in seen[k].values()), -k[0]))
+    pairs: dict[tuple[tuple[int, int], tuple[int, int]], tuple[F64, F64]] = {}
+    for a, b in itertools.combinations(seen, 2):
+        if a[0] == b[0]:
+            continue
+        xs, ys = [], []
+        for key in seen[a].keys() & seen[b].keys():
+            _, i, j = np.intersect1d(seen[a][key][0], seen[b][key][0], return_indices=True)
+            xs.append(seen[a][key][1][i])
+            ys.append(seen[b][key][1][j])
+        x = np.concatenate(xs).astype(np.float64) if xs else np.empty(0)
+        if len(x) >= MIN_COMMON:
+            y = np.concatenate(ys).astype(np.float64)
+            pairs[a, b], pairs[b, a] = (x, y), (y, x)
+    maps: dict[tuple[int, int], Mapping] = {ref: _shift(0.0)}
+    links: list[Link] = []
+    while True:
+        ready = [(len(xy[0]), a, b) for (a, b), xy in pairs.items() if a not in maps and b in maps]
+        if not ready:
+            break
+        _, a, b = max(ready)
+        convert, ppm, p99, worst = fit(*pairs[a, b])
+        maps[a] = _then(convert, maps[b])
+        links.append(Link(a[0], a[1], b[0], "packets", len(pairs[a, b][0]), ppm, p99, worst))
+    starts = {(p.node, p.boot): p.start for log in logs.values() for p in log.parts
+              if p.source == "start" and p.start is not None}
+    unlinked = []
+    for k in seen:
+        if k in maps:
+            continue
+        anchor = next((m for m in starts if m in maps), None)
+        if k in starts and anchor is not None:
+            at = float(maps[anchor](np.array([float(starts[anchor])]))[0])
+            maps[k] = _shift(at - starts[k])
+            links.append(Link(k[0], k[1], anchor[0], "ticket"))
+        else:
+            unlinked.append(k)
+    return Timeline(ref, maps, links, unlinked)
+
+
+# ---- 帳簿を照合する -------------------------------------------------------------
+
+
+@dataclass
+class Route:
+    """送った機 → 受けた機 の内訳."""
+
+    tx: int
+    rx: int
+    stored: int = 0
+    skipped: int = 0
+    lost: int = 0
+    not_sent: int = 0
+    missed: int = 0
+    cut: int = 0
+    edge: int = 0
+    conflict: int = 0  # 送っていないはずなのに受けた（0 のはず）
+    gaps: dict[str, int] = field(default_factory=dict)
+    tx_known: bool = True  # 送った側の一覧がある
+    quiet: list[tuple[str, float, float]] = field(default_factory=list)  # (理由, 始, 終 [us])
+
+    @property
+    def total(self) -> int:
+        """記録の間に送る番が来た連番の数（端を除く）."""
+        return (self.stored + self.skipped + self.lost + self.not_sent + self.missed + self.cut
+                + sum(self.gaps.values()))
+
+
+@dataclass
+class NodeReport:
+    """1 台分のまとめ."""
+
+    node: int
+    where: str
+    files: list[str]
+    rows: int
+    after_stop: int = 0
+    outside: int = 0
+    drops: dict[str, int] = field(default_factory=dict)
+    lost: int = 0
+    short_rows: int = 0  # 帳簿では書いたのに、ファイルに無い行
+    short_why: str = ""
+    unexplained: int = 0
+    gaps: list[tuple[str, float, float]] = field(default_factory=list)  # (理由, 始, 終 [sec])
+
+
+@dataclass
+class Missing:
+    """ファイルの無い機（他の機の控えから分かること）."""
+
+    node: int
+    rows: int | None = None
+    heard: dict[int, int] = field(default_factory=dict)
+    last_sec: float | None = None
+
+
+@dataclass
+class Merged:
+    """まとめた結果."""
+
+    sid: str
+    start: datetime | None  # 記録の始まりの日時（どの機も知らなければ None）
+    length_sec: float
+    logs: dict[int, NodeLog]
+    timeline: Timeline
+    origin: float  # 記録の始まり（基準の時計）[us]
+    end: float
+    nodes: list[NodeReport]
+    paths: list[Route]
+    missing: list[Missing]
+    marks: list[tuple[float, str, str]]  # (時刻 [sec], ラベル, 印の番号)
+
+    @property
+    def unexplained(self) -> int:
+        """説明のつかない差の合計."""
+        return sum(n.unexplained for n in self.nodes) + sum(p.conflict for p in self.paths)
+
+
+@dataclass
+class _Span:
+    lo: float
+    hi: float
+    source: str
+    cut: bool  # 停止の合図なしに終わった
+
+
+def _spans(log: NodeLog, tl: Timeline, end: float) -> list[_Span]:
+    """1 台が記録していた区間を、基準の時計で返す."""
+    out = []
+    for p in log.parts:
+        convert = tl.maps.get((p.node, p.boot))
+        lo = p.start if p.start is not None else p.first
+        hi = p.stop if p.stop is not None else p.last
+        if convert is None or lo is None or hi is None:
+            continue
+        a, b = convert(np.array([lo, hi], np.float64))
+        if a < end:
+            out.append(_Span(float(a), min(float(b), end), p.source, p.stop is None))
+    return out
+
+
+def _seq_times(logs: dict[int, NodeLog], tl: Timeline, tx: int,
+               boot: int) -> tuple[I64, F64] | None:
+    """送った機の連番と、その電波の時刻（基準の時計）。誰も受けていなければ None."""
+    seqs, times = [], []
+    for n, log in logs.items():
+        for b in {p.boot for p in log.parts} & {k[1] for k in tl.maps if k[0] == n}:
+            m = ((log.boots == b) & (log.tx == tx) & (log.tx_boot == boot)
+                 & (log.seq != io.SEQ_UNKNOWN))
+            seqs.append(log.seq[m])
+            times.append(tl.maps[n, b](log.rx[m].astype(np.float64)))
+    if not seqs or not sum(map(len, seqs)):
+        return None
+    s, i = np.unique(np.concatenate(seqs), return_index=True)
+    known = dict(zip(s.tolist(), np.concatenate(times)[i].tolist(), strict=True))
+    # 誰も受けなかった番号の時刻は、帳簿の「次に送る連番」から補う（送信が止まっていた間も分かる）
+    before: dict[int, float] = {}
+    after: dict[int, float] = {}
+    for n, log in logs.items():
+        for c in log.copies:
+            convert = tl.maps.get((n, c.writer_boot))
+            if (c.node, c.boot) == (tx, boot) and c.at is not None and convert is not None:
+                at_c = float(convert(np.array([float(c.at)]))[0])
+                nxt = c.values["tx_seq"]
+                before[nxt - 1] = min(before.get(nxt - 1, at_c), at_c)
+                after[nxt] = max(after.get(nxt, at_c), at_c)
+    bases = [base for log in logs.values() for base in log.lists.get((tx, boot), ())]
+    lo, hi = min([int(s[0]), *bases]), max([int(s[-1]), *before])
+    points = {k: v for k, v in {**after, **before, **known}.items() if k <= hi}
+    ks = np.array(sorted(points), np.int64)
+    ts = np.maximum.accumulate(np.array([points[int(k)] for k in ks]))  # 帳簿の時刻は数 ms ずれうる
+    every = np.arange(lo, hi + 1, dtype=np.int64)
+    at = np.interp(every, ks, ts)
+    at = np.where(every < ks[0], ts[0] + (every - ks[0]) * SEND_INTERVAL_US, at)
+    return every, np.asarray(at)
+
+
+def _in_windows(seq: I64, windows: dict[int, tuple[int, int]]) -> tuple[NDArray[np.bool_], I64]:
+    """連番ごとに、(その区切りの一覧があるか, 保存を省く段)."""
+    if not windows:
+        return np.zeros(len(seq), bool), np.ones(len(seq), np.int64)
+    bases = np.array(sorted(windows), np.int64)
+    steps = np.array([windows[int(b)][1] for b in bases], np.int64)
+    base = seq - seq % WINDOW_LEN
+    i = np.minimum(np.searchsorted(bases, base), len(bases) - 1)
+    have = bases[i] == base
+    return have, np.where(have, steps[i], 1)
+
+
+def _quiet(spans: list[_Span], at: F64, heard: F64) -> list[tuple[str, float, float]]:
+    """受けた機が記録していた間で、1 発も届かない時間が QUIET_US を超える所を、理由つきで返す.
+
+    Args:
+        spans: 受けた機が記録していた区間。
+        at: 送る番が来た連番の時刻（全部の起動の分）。
+        heard: そのうち受けた分の時刻。
+    """
+    out = []
+    for s in spans:
+        t = np.concatenate([[s.lo], np.sort(heard[(heard > s.lo) & (heard < s.hi)]), [s.hi]])
+        for i in np.nonzero(np.diff(t) > QUIET_US)[0]:
+            a, b = float(t[i]), float(t[i + 1])
+            sent = int(((at > a) & (at < b)).sum())  # 送信が続いていれば、時間 ÷ 間隔に近い数になる
+            why = "届かない" if sent > (b - a) / SEND_INTERVAL_US / 2 else "送る側が止まっていた"
+            out.append((why, a, b))
+    return out
+
+
+def _classify(p: Route, log: NodeLog, spans: list[_Span], boot: int, seq: I64, at: F64,
+              sent: dict[int, tuple[int, int]] | None) -> F64:
+    """1 つの経路・1 つの起動の連番を分けて p に足し、受けた電波の時刻を返す."""
+    m = (log.tx == p.tx) & (log.tx_boot == boot)
+    row = np.isin(seq, log.seq[m])
+    windows = log.lists.get((p.tx, boot), {})
+    listed, step = _in_windows(seq, windows)
+    heard = np.isin(seq, _bits(windows)) | row
+    if sent:
+        known, _ = _in_windows(seq, sent)
+        unsent = known & ~np.isin(seq, _bits(sent))
+        p.conflict += int((unsent & heard).sum())
+        unsent &= ~heard
+    else:
+        p.tx_known = False
+        unsent = np.zeros(len(seq), bool)
+    inside = np.zeros(len(seq), bool)
+    near = np.zeros(len(seq), bool)
+    shaky = np.zeros(len(seq), bool)
+    for s in spans:
+        inside |= (at >= s.lo + EDGE_US) & (at <= s.hi - EDGE_US)
+        near |= (at >= s.lo - EDGE_US) & (at <= s.hi + EDGE_US)
+        if s.cut:
+            shaky |= (at > s.hi - CUT_US) & (at <= s.hi)
+        if s.source in ("recover", "hole"):
+            shaky |= (at < s.lo + CUT_US) & (at >= s.lo)
+    shaky &= ~listed
+    p.edge += int((near & ~inside).sum())
+    p.stored += int((inside & row).sum())
+    skip = heard & ~row & (seq % step != 0)
+    p.skipped += int((inside & skip).sum())
+    p.lost += int((inside & heard & ~row & ~skip).sum())
+    p.not_sent += int((inside & unsent).sum())
+    p.cut += int((inside & ~heard & ~unsent & shaky).sum())
+    p.missed += int((inside & ~heard & ~unsent & ~shaky).sum())
+    out = ~near
+    if not out.any():
+        return at[heard]
+    lows = np.array([s.lo for s in spans])
+    nxt = np.searchsorted(lows, at[out])
+    for i, n in zip(*np.unique(nxt, return_counts=True), strict=True):
+        why = CAUSES["end"] if i == len(spans) else \
+            CAUSES["late"] if i == 0 else CAUSES.get(spans[i].source, spans[i].source)
+        p.gaps[why] = p.gaps.get(why, 0) + int(n)
+    return at[heard]
+
+
+def _session_range(logs: dict[int, NodeLog], tl: Timeline) -> tuple[float, float]:
+    """記録の始まりと終わり（基準の時計）。終わりは、止めた機の停止の合図の時刻."""
+    starts: list[float] = []
+    stops: list[float] = []
+    by: list[float] = []  # 止めた機の停止の合図
+    lows: list[float] = []
+    highs: list[float] = []
+    for log in logs.values():
+        for p in log.parts:
+            convert = tl.maps.get((p.node, p.boot))
+            if convert is None:
+                continue
+            for t, out in ((p.start if p.source == "start" else None, starts), (p.stop, stops),
+                           (p.stop if p.stop_by == p.node else None, by), (p.first, lows),
+                           (p.last, highs)):
+                if t is not None:
+                    out.append(float(convert(np.array([t], np.float64))[0]))
+    return min(starts or lows), min(by or stops or [max(highs)])
+
+
+def _short(log: NodeLog, copies: list[Copy], cut: bool) -> tuple[int, str]:
+    """帳簿では書いたのにファイルに無い行の数と、理由（分からなければ空）."""
+    short = 0
+    for boot, have in log.written().items():
+        booked = [c.values["rows"] for c in copies if (c.node, c.boot) == (log.node, boot)]
+        if boot in log.closed:
+            booked = [log.closed[boot], *booked]
+        short += max(0, max(booked, default=0) - have)
+    if not short:
+        return 0, ""
+    if any(p.source == "hole" for p in log.parts):
+        return short, CAUSES["hole"]
+    if log.damaged:
+        return short, "ファイルが壊れている"
+    return short, "SD に書く前に途切れた" if cut else ""
+
+
+def _node_report(log: NodeLog, tl: Timeline, copies: list[Copy], spans: list[_Span],
+                 origin: float, end: float) -> NodeReport:
+    r = NodeReport(node=log.node, where=log.where, files=log.files, rows=len(log.rx),
+                   outside=log.outside, drops=log.drops)
+    prev = origin
+    for s in spans:
+        if s.lo - prev > EDGE_US:
+            why = CAUSES["late"] if prev == origin else CAUSES.get(s.source, s.source)
+            r.gaps.append((why, (prev - origin) / US_PER_SEC, (s.lo - origin) / US_PER_SEC))
+        prev = max(prev, s.hi)
+    if end - prev > EDGE_US:
+        r.gaps.append((CAUSES["end"], (prev - origin) / US_PER_SEC, (end - origin) / US_PER_SEC))
+    if log.where == "sd":
+        cut = len(spans) > 1 or any(s.cut for s in spans)
+        r.short_rows, r.short_why = _short(log, copies, cut)
+    r.after_stop = sum(int((tl.maps[k](log.rx[log.boots == k[1]].astype(np.float64)) > end).sum())
+                       for k in tl.maps if k[0] == log.node)
+    return r
+
+
+def _missing(node: int, sid_copies: dict[int, list[Copy]], tl: Timeline, origin: float) -> Missing:
+    """ファイルの無い機について、他の機の控えから分かることをまとめる."""
+    out = Missing(node)
+    by_boot: dict[int, list[Copy]] = defaultdict(list)
+    for owner, copies in sid_copies.items():
+        for c in copies:
+            if c.node != node:
+                continue
+            by_boot[c.boot].append(c)
+            convert = tl.maps.get((owner, c.writer_boot))
+            if convert is not None and c.at is not None:
+                t = (float(convert(np.array([float(c.at)]))[0]) - origin) / US_PER_SEC
+                out.last_sec = t if out.last_sec is None else max(out.last_sec, t)
+    if by_boot:
+        out.rows = sum(max(c.values["rows"] for c in cs) for cs in by_boot.values())
+        for cs in by_boot.values():
+            for tx in cs[0].heard:
+                v = [c.heard.get(tx, 0) for c in cs]
+                out.heard[tx] = out.heard.get(tx, 0) + max(v) - min(v)
+    return out
+
+
+def merge(files: dict[int, list[Path]], sid: str) -> Merged:
+    """1 つの記録をまとめる.
+
+    Args:
+        files: 機番号 → ファイル（記録の順）。choose の結果。
+        sid: セッション番号。
+
+    Returns:
+        まとめた結果。
+
+    Raises:
+        MergeError: CSI の行が 1 つも無い。別の記録が混ざっている。
+        OSError: 読めない。
+    """
+    logs = {n: read_node(paths, sid) for n, paths in files.items()}
+    if not any(len(log.rx) for log in logs.values()):
+        raise MergeError(f"sid {sid} に CSI の行がありません")
+    tl = align(logs)
+    origin, end = _session_range(logs, tl)
+    copies = {n: log.copies for n, log in logs.items()}
+    flat = list(itertools.chain.from_iterable(copies.values()))
+    spans = {n: _spans(log, tl, end) for n, log in logs.items()}
+    reports = {n: _node_report(log, tl, flat, spans[n], origin, end) for n, log in logs.items()}
+    members = set(logs) | set().union(*(log.members for log in logs.values()))
+    paths = {(tx, rx): Route(tx, rx) for rx in logs for tx in sorted(members) if tx != rx}
+    boots = {k for log in logs.values() for k in log.lists if k[0] in members}
+    due: dict[int, list[F64]] = defaultdict(list)
+    got: dict[tuple[int, int], list[F64]] = defaultdict(list)
+    for tx, boot in sorted(boots):
+        if (st := _seq_times(logs, tl, tx, boot)) is None:
+            continue
+        seq, at = st
+        keep = (at >= origin + EDGE_US) & (at <= end - EDGE_US)
+        sent = logs[tx].lists.get((tx, boot)) if tx in logs else None
+        for rx in logs:
+            if rx != tx:
+                got[tx, rx].append(_classify(paths[tx, rx], logs[rx], spans[rx], boot, seq[keep],
+                                             at[keep], sent))
+        due[tx].append(at)
+    for (tx, rx), p in paths.items():
+        reports[rx].lost += p.lost
+        if due[tx]:
+            p.quiet = _quiet(spans[rx], np.concatenate(due[tx]), np.concatenate(got[tx, rx]))
+    for n, r in reports.items():
+        explained = sum(v for k, v in r.drops.items() if k != USB_ROWS)
+        explained += r.short_rows if logs[n].damaged else 0
+        left = max(0, r.lost - r.drops.get(USB_ROWS, 0))
+        r.unexplained = max(0, left - explained) + (r.short_rows if not r.short_why else 0)
+    return Merged(sid=sid, start=_wall_clock(logs, tl, origin),
+                  length_sec=(end - origin) / US_PER_SEC, logs=logs, timeline=tl, origin=origin,
+                  end=end, nodes=[reports[n] for n in sorted(reports)],
+                  paths=[paths[k] for k in sorted(paths, key=lambda k: (k[1], k[0]))],
+                  missing=[_missing(n, copies, tl, origin) for n in sorted(members - set(logs))],
+                  marks=_marks(logs, tl, origin))
+
+
+def _wall_clock(logs: dict[int, NodeLog], tl: Timeline, origin: float) -> datetime | None:
+    """記録の始まりの日時（各機の日時の行の中央値。PC の時差で表す）."""
+    est = [ms - (float(tl.maps[n, boot](np.array([float(t)]))[0]) - origin) / 1000
+           for n, log in logs.items() for boot, t, ms in log.clocks if (n, boot) in tl.maps]
+    if not est:
+        return None
+    return datetime.fromtimestamp(float(np.median(est)) / 1000).astimezone()
+
+
+def _marks(logs: dict[int, NodeLog], tl: Timeline, origin: float) -> list[tuple[float, str, str]]:
+    """印を 1 つずつにまとめる（付けた機の記録を優先。取り消した印は除く）."""
+    best: dict[str, tuple[bool, float, str]] = {}
+    cancelled = set().union(*(log.cancels for log in logs.values()))
+    for n, log in logs.items():
+        for boot, t, kv in log.marks:
+            if t is None or (n, boot) not in tl.maps or kv["ev"] in cancelled:
+                continue
+            at = (float(tl.maps[n, boot](np.array([float(t)]))[0]) - origin) / US_PER_SEC
+            own = kv["from"] == str(n)
+            if kv["ev"] not in best or own:
+                best[kv["ev"]] = (own, at, kv["label"])
+    return sorted((at, label, ev) for ev, (_, at, label) in best.items())
+
+
+# ---- 書く・読む -----------------------------------------------------------------
+
+
+def subcarrier_order() -> I64:
+    """生の並び（0..31, -32..-1）から、使えるサブキャリアを周波数の昇順に取り出す位置."""
+    return np.asarray(io.valid_subcarrier_index("htltf") % io.N_SUBCARRIERS_PER_LTF, np.int64)
+
+
+def save(m: Merged, path: Path) -> int:
+    """全機の行を時刻の順に 1 つの Parquet に書く（書いた行の数を返す）.
+
+    列: t_us（記録の始まりから [us]）・tx・rx（機番号）・tx_boot・rx_boot・seq・rssi_dbm・
+    noise_floor_dbm・channel・rx_us（受けた機の元の受信時刻）・
+    csi_re・csi_im（各 56 サブキャリア・周波数の昇順）。
+
+    Raises:
+        OSError: 書けない。
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pos = subcarrier_order()
+    width = len(pos)
+    index = []
+    for n, log in m.logs.items():
+        for k in [k for k in m.timeline.maps if k[0] == n]:
+            i = np.nonzero(log.boots == k[1])[0]
+            t = m.timeline.maps[k](log.rx[i].astype(np.float64))
+            ok = t <= m.end
+            index.append((np.full(int(ok.sum()), n), i[ok], t[ok] - m.origin))
+    who, at, t_us = (np.concatenate([x[c] for x in index]) for c in range(3))
+    order = np.argsort(t_us, kind="stable")
+    fields = [("t_us", pa.int64()), ("tx", pa.uint8()), ("rx", pa.uint8()),
+              ("tx_boot", pa.uint32()),
+              ("rx_boot", pa.uint32()), ("seq", pa.int64()), ("rssi_dbm", pa.int8()),
+              ("noise_floor_dbm", pa.int8()), ("channel", pa.uint8()), ("rx_us", pa.uint32()),
+              ("csi_re", pa.list_(pa.int8(), width)), ("csi_im", pa.list_(pa.int8(), width))]
+    meta = {"schema": PARQUET_SCHEMA, "sid": m.sid, "start": m.start.isoformat() if m.start else "",
+            "subcarrier_index": json.dumps(io.valid_subcarrier_index("htltf").tolist()),
+            "clock": ",".join(sorted({x.method for x in m.timeline.links})),
+            "marks": json.dumps(m.marks)}
+    schema = pa.schema([pa.field(n, t) for n, t in fields],
+                       metadata={f"csikit.merge.{k}": v for k, v in meta.items()})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    names = {"tx": "tx", "tx_boot": "tx_boot", "rx_boot": "boots", "seq": "seq", "rssi_dbm": "rssi",
+             "noise_floor_dbm": "noise", "channel": "channel", "rx_us": "rx_raw"}
+    with pq.ParquetWriter(tmp, schema, compression="zstd") as out:
+        for lo in range(0, len(order), CHUNK_ROWS):
+            o = order[lo:lo + CHUNK_ROWS]
+            data = {name: np.empty(len(o), np.int64) for name in names}
+            csi = np.empty((len(o), width, 2), np.int8)
+            for n, log in m.logs.items():
+                mine = who[o] == n
+                rows = at[o][mine]
+                for name, attr in names.items():
+                    data[name][mine] = getattr(log, attr)[rows]
+                if len(rows):
+                    csi[mine] = log.csi[rows].reshape(len(rows), -1, 2)[:, pos]
+            cols = {**data, "rx": who[o], "t_us": np.round(t_us[o]).astype(np.int64)}
+            arrays = [pa.array(cols[n]).cast(t) for n, t in fields[:-2]]
+            for c in (1, 0):  # 生の並びは [虚部, 実部]
+                flat = pa.array(csi[:, :, c].ravel())
+                arrays.append(pa.FixedSizeListArray.from_arrays(flat, width))
+            out.write_table(pa.Table.from_arrays(arrays, schema=schema))
+    tmp.replace(path)  # 書きかけのファイルを残さない
+    return len(order)
+
+
+def load_path(path: str | Path, tx: int, rx: int) -> io.RxCapture:
+    """まとめた表から、1 つの経路（tx が送り rx が受けた分）を読む.
+
+    time_sec は記録の始まりからの時刻なので、どの経路でもそのまま比べられる。
+
+    Raises:
+        FileNotFoundError: ファイルが無い。
+        ValueError: merge の表ではない・その経路の行が無い。
+    """
+    import pyarrow.parquet as pq
+
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"まとめた表が見つかりません: {path}")
+    meta = pq.read_schema(path).metadata or {}
+    if meta.get(b"csikit.merge.schema") != PARQUET_SCHEMA.encode():
+        raise ValueError(f"{path}: csikit merge の表（版 {PARQUET_SCHEMA}）ではありません")
+    table = pq.read_table(path, filters=[("tx", "=", tx), ("rx", "=", rx)])
+    if table.num_rows == 0:
+        raise ValueError(f"{path}: N{tx} → N{rx} の行がありません")
+    idx = np.array(json.loads(meta[b"csikit.merge.subcarrier_index"]), np.int64)
+
+    def comp(name: str) -> F64:
+        flat = table.column(name).combine_chunks().flatten().to_numpy()
+        return np.asarray(flat.reshape(-1, len(idx), 1), np.float64)
+
+    def col(name: str) -> I64:
+        return np.asarray(table.column(name).to_numpy(), np.int64)
+
+    return io.RxCapture(csi=comp("csi_re") + 1j * comp("csi_im"), subcarrier_index=idx,
+                        time_sec=col("t_us") / US_PER_SEC, seq=col("seq"), rssi_dbm=col("rssi_dbm"),
+                        noise_floor_dbm=col("noise_floor_dbm"), ltf="htltf", tx=f"N{tx}")
+
+
+# ---- 報告 --------------------------------------------------------------------
+
+
+def report(m: Merged) -> Iterable[str]:
+    """人が読む報告の行."""
+    start = m.start.isoformat(timespec="milliseconds") if m.start else "日時不明"
+    yield f"記録 {m.sid}  始まり {start}  長さ {m.length_sec:.1f} 秒"
+    yield "時計"
+    yield f"  基準: N{m.timeline.ref[0]}"
+    for x in m.timeline.links:
+        if x.method == "packets":
+            yield (f"  N{x.node} → N{x.to_node}: 共通の電波 {x.common} 発  "
+                   f"進み方の差 {x.ppm:+.2f} ppm  残りの誤差 99 % {x.p99_us / 1000:.4f} ms"
+                   f"・最大 {x.max_us / 1000:.4f} ms")
+        else:
+            yield (f"  N{x.node}: 共通の電波が無いので、開始の合図で大まかに合わせた"
+                   "（数十 ms ずれうる）")
+    for n, _ in m.timeline.unlinked:
+        yield f"  N{n}: 時計を合わせられない区間がある（表に入れていない）"
+    yield "機"
+    for r in m.nodes:
+        line = f"  N{r.node}: 行 {r.rows}（{r.where.upper()}・ファイル {len(r.files)} 個）"
+        if r.after_stop:
+            line += f"  停止の後の {r.after_stop} 行を除いた"
+        yield line
+        for why, a, b in r.gaps:
+            yield f"      {a:.1f}〜{b:.1f} 秒（{b - a:.1f} 秒間）の記録が無い: {why}"
+        if r.short_rows:
+            why = r.short_why or "理由が分からない"
+            yield f"      書いたはずの {r.short_rows} 行がファイルに無い: {why}"
+        if r.lost:
+            why = "・".join(f"{DROPS[k]} {v}" for k, v in r.drops.items() if v) or "なし"
+            yield f"      受けたのに失った {r.lost} 行（記録の中の計数: {why}）"
+    for gone in m.missing:
+        line = f"  N{gone.node}: ファイルが無い"
+        if gone.rows is not None:
+            heard = "・".join(f"N{t} から {c}" for t, c in sorted(gone.heard.items()) if c)
+            line += f"。他の機の控えでは {gone.rows} 行書いていた（受けた数: {heard or 'なし'}）"
+        yield line
+    yield "経路（送った機 → 受けた機）"
+    for p in m.paths:
+        if p.total == 0:
+            yield f"  N{p.tx} → N{p.rx}: 電波が 1 つも無い"
+            continue
+        unsent = p.not_sent if p.tx_known else "不明（届かないに含む）"
+        line = (f"  N{p.tx} → N{p.rx}: 行 {p.stored}/{p.total}"
+                f"  届かない {p.missed}（{p.missed / p.total:.1%}）  送っていない {unsent}")
+        for name, v in (("省いた", p.skipped), ("失った", p.lost), ("途切れた直前・直後", p.cut),
+                        ("矛盾", p.conflict), *p.gaps.items()):
+            line += f"  {name} {v}" if v else ""
+        yield line
+        for why, a, b in p.quiet:
+            lo, hi = (a - m.origin) / US_PER_SEC, (b - m.origin) / US_PER_SEC
+            yield f"      {lo:.1f}〜{hi:.1f} 秒（{hi - lo:.1f} 秒間）は 1 発も受けていない: {why}"
+    for t, label, ev in m.marks:
+        yield f"印 {t:.3f} 秒  {label}（{ev}）"
+    yield f"説明のつかない差: {m.unexplained}"

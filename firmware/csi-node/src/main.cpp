@@ -32,7 +32,7 @@
 //   REBOOT / WDTTEST   再起動 / ウォッチドッグの試験
 //   試験用のビルドだけ（CSI_NODE_TEST=1）: RATE <Hz>・REPLAY・FORGE・MUTE <秒>・REPLAYSTOP <秒>・SDFAULT <回数>
 //
-// まだ無いもの: 送る順番・時計合わせ・帳簿の照合（段階 3）。
+// まだ無いもの: 送る順番・全機共通の時計（段階 3-2・3-3）。
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -108,6 +108,8 @@ constexpr uint32_t CLOSE_WAIT_MS = 3000;      // 停止の後、伝票と受領�
 constexpr uint32_t RECEIPT_WAIT_MS = 2500;    // 開始・停止から、各機の受領をまとめるまで [ms]（CLOSE_WAIT_MS より短く）
 constexpr uint32_t JOIN_WAIT_MS = 3500;       // 起動の後、記録を再開する前に仲間の合図を待つ上限 [ms]
 constexpr uint32_t WINDOW_IDLE_MS = 2000;     // 途絶えた機の受信の一覧を書き出すまで [ms]
+constexpr uint32_t LEDGER_COPY_MS = 5000;     // 他の機の帳簿の控えを書く間隔 [ms]（累計なので、間が空いても失わない）
+constexpr uint32_t LEDGER_CLOSE_MS = 500;     // 停止の後の間隔 [ms]（閉じる前に、最後の控えを残す）
 constexpr uint32_t MARK_ATTEMPTS = 5;         // 印を送る回数の上限
 constexpr uint32_t MARK_RETRY_MS = 150;       // その間隔 [ms]
 constexpr size_t MARK_LABEL_LEN = 24;         // 印のラベルの上限 [byte]
@@ -139,7 +141,7 @@ struct __attribute__((packed)) DataPacket {
 };
 
 constexpr uint32_t CTRL_MAGIC = 0x47495343;  // "CSIG"
-constexpr uint16_t CTRL_VERSION = 4;         // 版 3（段階 1）・1 対 1 の版 2 とは形が違い、互いに無視する
+constexpr uint16_t CTRL_VERSION = 5;         // 版 4（段階 2）より前・1 対 1 の版 2 とは形が違い、互いに無視する
 enum CtrlCmd : uint8_t {
   CTRL_HELLO = 1,      // 合図（arg = 今のチャンネル）
   CTRL_CH_PREP = 2,    // 予告: このチャンネルに移れるか（arg = チャンネル、ref = 予告の番号）
@@ -149,7 +151,17 @@ enum CtrlCmd : uint8_t {
   CTRL_MARK = 6,       // 印（body = MarkBody。初めて受けた機は 1 回だけ中継する）
   CTRL_MARK_ACK = 7,   // 印の受領（arg = 印を付けた機番号、body = MarkBody）
 };
-constexpr size_t BODY_LEN = 40;  // [byte]
+constexpr size_t BODY_LEN = 112;  // [byte]
+// 帳簿: 送り元が送った数・受けた数・書いた行数の累計（ADR 0010 の 7）。聞いた機が控えとして自分の記録に書く
+struct __attribute__((packed)) Ledger {
+  uint32_t tx_seq;     // 次に送る連番（起動から）
+  uint32_t tx_fail;    // 送れなかった数（起動から）
+  uint32_t rows;       // SD に渡した CSI の行（今の記録）
+  uint32_t rows_lost;  // SD のバッファがあふれて失った行（今の記録）
+  uint32_t skipped;    // 段の決まりで省いた数（起動から）
+  uint32_t dropped;    // キューがあふれて失った数（起動から）
+  uint32_t heard[MAX_NODES];  // 機ごとの、受けた CSI 用の電波の数（起動から）
+};
 // 印以外の制御パケットが載せる、送り元の記録の状態と日時
 struct __attribute__((packed)) StateBody {
   uint32_t epoch;
@@ -161,7 +173,7 @@ struct __attribute__((packed)) StateBody {
   uint8_t time_src;      // 0 = 日時を知らない、1 = 他の機から聞いた、2 = 自分で知った（TIME・NTP）
   int16_t tz_min;
   int64_t unix_ms;
-  uint8_t reserved[16];  // 段階 3 の帳簿（0 を入れる）
+  Ledger ledger;
 };
 static_assert(sizeof(StateBody) == BODY_LEN, "StateBody");
 enum MarkKind : uint8_t { MARK_NOTE = 1, MARK_CANCEL = 2 };
@@ -173,6 +185,7 @@ struct __attribute__((packed)) MarkBody {
   uint8_t kind;     // MarkKind
   uint16_t age_ms;  // ボタンを押してから、このパケットを送るまで [ms]
   char label[MARK_LABEL_LEN];  // 取り消しなら、取り消す印の番号
+  uint8_t reserved[BODY_LEN - 16 - MARK_LABEL_LEN];  // 0 を入れる
 };
 static_assert(sizeof(MarkBody) == BODY_LEN, "MarkBody");
 struct __attribute__((packed)) CtrlPacket {
@@ -189,6 +202,7 @@ struct __attribute__((packed)) CtrlPacket {
   uint8_t tag[csi_auth::TAG_LEN];
 };
 constexpr size_t CTRL_SIGNED_LEN = offsetof(CtrlPacket, tag);
+static_assert(sizeof(CtrlPacket) <= ESP_NOW_MAX_DATA_LEN, "CtrlPacket");
 
 // ESP-NOW のフレーム（802.11 の Action・ベンダ固有）の中の位置 [byte]
 constexpr uint8_t FRAME_CTRL_ACTION = 0xD0;
@@ -266,12 +280,13 @@ static bool g_step_auto = true;
 static volatile uint8_t g_sd_step = 1;  // SD に残す行を省く段
 static volatile uint32_t g_sd_skipped = 0;  // SD の段の決まりで省いた数
 
-// 受信の一覧（Wi-Fi タスクが足し、loop が書き出す）
+// 受信の一覧（Wi-Fi タスクが足し、loop が書き出す）と、送信の一覧（送信タスクが足す。送れた連番だけ）
 struct WindowEvent {
-  uint8_t node;
+  uint8_t node;  // 自分の機番号なら送信の一覧
   csi_rec::RxWindow w;
 };
-static csi_rec::RxWindow g_windows[MAX_NODES];     // g_seq_mux で守る
+static csi_rec::RxWindow g_windows[MAX_NODES];     // g_seq_mux で守る。自分の番号の所は送信の一覧
+static volatile uint32_t g_heard_n[MAX_NODES] = {};  // 機ごとの、一覧に足した数（起動から）
 static volatile uint32_t g_window_ms[MAX_NODES] = {};
 constexpr UBaseType_t WINDOW_QUEUE_DEPTH = 32;
 static QueueHandle_t g_window_queue = nullptr;
@@ -283,6 +298,7 @@ struct CtrlEvent {
   uint8_t cmd;
   uint16_t arg;
   uint32_t ref;
+  uint32_t boot;   // 送り元の起動回数
   uint32_t rx_ms;  // 受けた時刻 [ms]
   uint8_t body[BODY_LEN];
 };
@@ -378,7 +394,7 @@ static bool rx_us_at(uint32_t at_ms, uint32_t *rx_us) {
   return have;
 }
 
-// 受信の一覧に足す（Wi-Fi タスク）。区切りをまたいだ分は loop に渡す
+// 一覧に足す（受信は Wi-Fi タスク、送信は送信タスク）。区切りをまたいだ分は loop に渡す
 static void add_window(uint8_t node, uint32_t boot, uint32_t seq) {
   WindowEvent ev;
   ev.node = node;
@@ -386,6 +402,7 @@ static void add_window(uint8_t node, uint32_t boot, uint32_t seq) {
   const bool full = csi_rec::window_add(g_windows[node - 1], boot, seq, &ev.w);
   portEXIT_CRITICAL(&g_seq_mux);
   g_window_ms[node - 1] = millis();
+  g_heard_n[node - 1]++;
   if (full && xQueueSend(g_window_queue, &ev, 0) != pdTRUE) g_window_lost++;
 }
 
@@ -498,7 +515,7 @@ static void on_espnow_recv(const uint8_t *mac, const uint8_t *data, int len) {
     if (g_ack_ref != 0 && c.arg == g_group.cfg.node && c.ref == g_ack_ref) g_ack_mask |= node_bit(node);
     return;
   }
-  CtrlEvent ev = {node, c.cmd, c.arg, c.ref, millis(), {}};
+  CtrlEvent ev = {node, c.cmd, c.arg, c.ref, c.boot, millis(), {}};
   memcpy(ev.body, c.body, sizeof(ev.body));
   xQueueSend(g_ctrl_queue, &ev, 0);  // あふれたら捨てる（送る側が繰り返す）
 }
@@ -672,6 +689,8 @@ static void sender_task(void *arg) {
                           g_temp_c, 0, g_group.boot, seq, millis()};
     if (esp_now_send(BROADCAST_ADDR, reinterpret_cast<const uint8_t *>(&d), sizeof(d)) != ESP_OK) {
       g_send_err++;
+    } else {
+      add_window(g_group.cfg.node, g_group.boot, seq);
     }
     g_seq = seq + 1;  // 失敗しても進める（受ける側では欠番として見える）
   }
@@ -739,6 +758,7 @@ static void format_mac(char out[13], const uint8_t mac[csi_group::MAC_LEN]) {
 // 記録の状態（loop だけが読み書きする。電波で配り、NVS にも残す）
 static csi_rec::RecState g_rec;
 static uint32_t g_start_at_ms = 0;  // 記録を始める時刻 [ms]（millis）
+static uint32_t g_open_sid = 0;     // 今の記録（0 = 無し。SD が無くても入る）
 
 // 起動時と SD のファイルの見出し。先頭の 2 行と # tx の行は csi-rx と同じ形（PC 側の読み取りをそのまま使うため）
 static void print_header(Print &out) {
@@ -897,6 +917,23 @@ static CtrlPacket g_last_sent = {};  // 試験用（REPLAY）に残す
 static CtrlPacket g_last_stop = {};  // 試験用（REPLAYSTOP）: 最後に送った「停止」の合図
 #endif
 
+static Ledger own_ledger() {
+  // 開始を受け取ってから自分のファイルを開くまでは、行の数がまだ前の記録のもの
+  const bool opened = g_rec.rec == 0 || g_open_sid == g_rec.sid;
+  const node_rec::Counts c = opened ? node_rec::counts() : node_rec::Counts{0, 0};
+  Ledger l = {};
+  l.tx_seq = g_seq;
+  l.tx_fail = g_send_err + g_cb_fail;
+  l.rows = c.rows;
+  l.rows_lost = c.rows_lost;
+  l.skipped = g_sd_skipped;
+  l.dropped = g_dropped;
+  for (uint8_t n = 1; n <= MAX_NODES; n++) {
+    if (n != g_group.cfg.node) l.heard[n - 1] = g_heard_n[n - 1];
+  }
+  return l;
+}
+
 static StateBody state_body() {
   const int32_t left = static_cast<int32_t>(g_start_at_ms - millis());
   StateBody b = {};
@@ -909,6 +946,7 @@ static StateBody state_body() {
   b.time_src = node_time::direct() ? 2 : node_time::known() ? 1 : 0;
   b.tz_min = node_time::tz_min();
   b.unix_ms = node_time::unix_ms();
+  b.ledger = own_ledger();
   return b;
 }
 
@@ -1061,13 +1099,14 @@ static uint16_t alive_mask() {
 struct PeerState {  // 他の機が合図で伝えてきた状態（loop だけが読み書きする）
   uint32_t epoch = 0;
   uint8_t sd = 0;  // node_rec::Sd
+  uint32_t copy_sid = 0;  // 最後に帳簿の控えを書いた記録と、その時刻 [ms]
+  uint32_t copy_ms = 0;
 };
 static PeerState g_peer_state[MAX_NODES];
 static uint32_t g_burst = 0;             // 合図をすぐに送る残りの回数
 static bool g_receipt_due = false;       // 開始・停止の受領をまだまとめていない
 static uint32_t g_receipt_at_ms = 0;
 static const char *g_ack_cmd = nullptr;  // シリアルから受けた MSTART・MSTOP の応答を待っている
-static uint32_t g_open_sid = 0;          // 今の記録（0 = 無し。SD が無くても入る）
 static bool g_rows_started = false;
 static bool g_closing = false;           // 停止の後、伝票と受領を書くために閉じずにいる
 static uint32_t g_close_at_ms = 0;
@@ -1133,6 +1172,35 @@ static void command_stop(const char *source, bool reply) {
   set_state(next, millis(), next.by);
 }
 
+// 帳簿を 1 行書く（# ledger）。rx_us は、この行を書いた機の受信時刻（まだ何も受けていなければ -1）
+static void write_ledger(uint8_t node, uint32_t boot, const Ledger &l) {
+  char heard[MAX_NODES * 14 + 1] = "-";
+  size_t pos = 0;
+  for (uint8_t n = 1; n <= MAX_NODES; n++) {
+    if (n == node || csi_group::is_zero_mac(g_group.cfg.macs[n - 1])) continue;
+    pos += snprintf(heard + pos, sizeof(heard) - pos, "%s%u:%lu", pos ? "," : "", n,
+                    (unsigned long)l.heard[n - 1]);
+  }
+  uint32_t rx_us = 0;
+  const bool have = rx_us_at(millis(), &rx_us);
+  note_printf("# ledger node=%u via=%s boot=%lu rx_us=%lld tx_seq=%lu tx_fail=%lu rows=%lu rows_lost=%lu "
+              "skipped=%lu dropped=%lu heard=%s\n",
+              node, node == g_group.cfg.node ? "self" : "air", (unsigned long)boot,
+              have ? static_cast<long long>(rx_us) : -1LL, (unsigned long)l.tx_seq,
+              (unsigned long)l.tx_fail, (unsigned long)l.rows, (unsigned long)l.rows_lost,
+              (unsigned long)l.skipped, (unsigned long)l.dropped, heard);
+}
+
+// 他の機の帳簿の控えを、同じ記録の間だけ書く
+static void copy_ledger(const CtrlEvent &ev, const StateBody &b) {
+  PeerState &p = g_peer_state[ev.node - 1];
+  if (g_open_sid == 0 || b.sid != g_open_sid) return;
+  if (p.copy_sid == b.sid && millis() - p.copy_ms < (b.rec != 0 ? LEDGER_COPY_MS : LEDGER_CLOSE_MS)) return;
+  p.copy_sid = b.sid;
+  p.copy_ms = millis();
+  write_ledger(ev.node, ev.boot, b.ledger);
+}
+
 // 他の機の合図: 新しい記録の状態を採り、日時を受け取る
 static void handle_state(const CtrlEvent &ev) {
   StateBody b;
@@ -1140,6 +1208,7 @@ static void handle_state(const CtrlEvent &ev) {
   g_heard = true;
   g_peer_state[ev.node - 1].epoch = b.epoch;
   g_peer_state[ev.node - 1].sd = b.sd;
+  copy_ledger(ev, b);
   // 日時: 知らなければ受け取る。自分で知った機からは毎回受け取り直す（進み方の差をためない）
   if (b.time_src != 0 && !node_time::direct() && (!node_time::known() || b.time_src == 2)) {
     const bool first = !node_time::known();
@@ -1158,12 +1227,12 @@ static void handle_state(const CtrlEvent &ev) {
   if (csi_rec::newer(next, g_rec)) set_state(next, ev.rx_ms + b.start_in_ms, ev.node);
 }
 
-// 受信の一覧の書き出し（# rxlist）。all ならたまりかけの分も出す
+// 受信の一覧（# rxlist）と送信の一覧（# txlist）の書き出し。all ならたまりかけの分も出す
 static void write_window(const WindowEvent &ev) {
   char hex[2 * sizeof(ev.w.bits) + 1];
   for (size_t i = 0; i < sizeof(ev.w.bits); i++) snprintf(hex + 2 * i, 3, "%02x", ev.w.bits[i]);
-  note_printf("# rxlist node=%u boot=%lu base=%lu bits=%s\n", ev.node, (unsigned long)ev.w.boot,
-              (unsigned long)ev.w.base, hex);
+  note_printf("# %s node=%u boot=%lu base=%lu bits=%s\n", ev.node == g_group.cfg.node ? "txlist" : "rxlist",
+              ev.node, (unsigned long)ev.w.boot, (unsigned long)ev.w.base, hex);
 }
 
 static void poll_windows(bool all) {
@@ -1183,9 +1252,10 @@ static void poll_windows(bool all) {
 // 開始・停止の伝票。全機が同じ epoch・sid で自分の記録に書く
 static void write_ticket(const char *kind) {
   uint32_t rx_us = 0;
-  rx_us_at(millis(), &rx_us);
-  note_printf("# ticket kind=%s epoch=%lu sid=%08lx by=%u rx_us=%lu\n", kind, (unsigned long)g_rec.epoch,
-              (unsigned long)g_open_sid, g_rec.by, (unsigned long)rx_us);
+  const bool have = rx_us_at(millis(), &rx_us);  // まだ何も受けていなければ -1
+  note_printf("# ticket kind=%s epoch=%lu sid=%08lx by=%u rx_us=%lld\n", kind, (unsigned long)g_rec.epoch,
+              (unsigned long)g_open_sid, g_rec.by, have ? static_cast<long long>(rx_us) : -1LL);
+  write_ledger(g_group.cfg.node, g_group.boot, own_ledger());
 }
 
 struct Masks {  // 状態ごとの機の集まり（自分を含む）
@@ -2020,6 +2090,7 @@ static void report(uint32_t elapsed_ms) {
     note_printf("# sdrows step=%u skipped=%lu queue_dropped=%lu window_lost=%lu\n", g_sd_step,
                 (unsigned long)g_sd_skipped, (unsigned long)dropped, (unsigned long)g_window_lost);
   }
+  if (g_open_sid != 0) write_ledger(g_group.cfg.node, g_group.boot, own_ledger());
   uint32_t rx_us = 0;
   if (node_time::known() && rx_us_at(millis(), &rx_us)) {  // 受信時刻と日時の対応（記録どうしを大まかに揃える）
     note_printf("# clock rx_us=%lu unix_ms=%lld source=%s\n", (unsigned long)rx_us,

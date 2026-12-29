@@ -13,6 +13,7 @@
     uv run csikit mesh start / stop          # 全機の SD の記録を始める / 止める
     uv run csikit mesh mark door             # 全機の記録に印（door）を付ける
     uv run csikit mesh check <記録.csv> …    # 取り込んだ記録の、無い行の理由を数える
+    uv run csikit merge [<sid>]              # 同じ記録の全機のファイルを 1 つの表にまとめ、照合する
     uv run csikit mesh role rx --port …      # その 1 台は電波を出さず、受けるだけにする
 
 ポートは指定しなければ ``WHO`` で探す。どの命令も受信機をリセットしない（record は ``--reset`` を
@@ -37,6 +38,7 @@ from csikit import (
     flash,
     group,
     io,
+    merge,
     mesh,
     meta,
     pairing,
@@ -344,6 +346,35 @@ def cmd_mesh_check(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def cmd_merge(args: argparse.Namespace) -> int:
+    """同じ記録の全機のファイルを、時計を合わせて 1 つの表にまとめ、帳簿を照合する."""
+    if not args.dir.is_dir():
+        raise CliError(f"記録のフォルダがありません: {args.dir}")
+    found = merge.find(args.dir)
+    if args.sid is None:
+        if not found:
+            raise CliError(f"グループの記録がありません: {args.dir}")
+        print("まとめられる記録（uv run csikit merge <sid>）")
+        for sid, nodes in found.items():
+            names = "・".join(f"N{n}" for n in merge.choose(nodes))
+            print(f"  {sid}  {names}  {min(p.name for ps in nodes.values() for p in ps)}")
+        return 0
+    if args.sid not in found:
+        raise CliError(f"sid {args.sid} の記録がありません: {args.dir}"
+                       "（番号の一覧は uv run csikit merge）")
+    try:
+        result = merge.merge(merge.choose(found[args.sid]), args.sid)
+    except merge.MergeError as e:
+        raise CliError(str(e)) from e
+    text = list(merge.report(result))
+    print("\n".join(text))
+    out = args.out / f"{args.sid}.merged.parquet"
+    rows = merge.save(result, out)
+    out.with_suffix(".txt").write_text("\n".join(text) + "\n", encoding="utf-8")
+    print(f"書いた: {out}（{rows} 行）と、この報告 {out.with_suffix('.txt').name}")
+    return 1 if result.unexplained else 0
+
+
 def cmd_mesh_status(args: argparse.Namespace) -> int:
     """グループの全機が電波で見えるかを出す."""
     board = need_grouped_node(args.port)
@@ -590,6 +621,14 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("duty", choices=mesh.DUTIES)
     m.add_argument("--port", required=True, help="役割を変える 1 台のポート")
     m.set_defaults(func=cmd_mesh_role)
+
+    p = sub.add_parser("merge", help="同じ記録の全機のファイルを 1 つの表にまとめ、照合する")
+    p.add_argument("sid", nargs="?", help="記録の番号（ファイル名の 8 桁。省くと一覧を出す）")
+    p.add_argument("--dir", type=Path, default=Path("data/raw"),
+                   help="取り込んだ記録のフォルダ（既定: %(default)s）")
+    p.add_argument("--out", type=Path, default=Path("data/processed"),
+                   help="表と報告の書き出し先（既定: %(default)s）")
+    p.set_defaults(func=cmd_merge)
 
     p = sub.add_parser("unpair", help="つながっている M5Stack Basic の組（相手の MAC と鍵）を消す")
     p.add_argument("--yes", action="store_true", help="確認を聞かない")
