@@ -2,6 +2,7 @@
 
 - ステータス: **採用**（2026-10-27。元の研究リポジトリで 2026-09-23 に決めた判断を引き継ぐ）
 - 対象: `src/csikit/meta.py`・`scripts/capture_csi.py`・`scripts/check_meta.py`・`scripts/fill_meta.py`・`examples/meta/`
+- 追記（2026-12-30）: グループの記録は schema=2（記録 1 回に 1 つ）にした。[ADR 0011](0011-session-metadata-and-layouts.md)。1 対 1 の記録は、この文書の形のまま
 
 ## 背景
 

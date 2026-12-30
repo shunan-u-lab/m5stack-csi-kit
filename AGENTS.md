@@ -17,6 +17,7 @@ uv run csikit channel 6 / txpower 8 / unpair    # 受信機経由で 2 台に命
 uv run csikit flash --group / mesh status       # グループの登録・様子（src/csikit/group.py・mesh.py）
 uv run csikit mesh add / replace / remove      # 1 台だけつないで足す・交換・外す（ほかへは電波で伝わる）
 uv run csikit mesh start / stop / mark / check  # 全機の SD の記録・印・照合（src/csikit/mesh.py・reception.py）
+uv run csikit place new / show / set           # 機を置いた場所（src/csikit/place.py・layout.py。ADR 0011）
 uv run csikit merge <sid>                      # 全機の記録を 1 つの表にまとめて照合（src/csikit/merge.py）
 ```
 
@@ -27,6 +28,7 @@ firmware/         送信機（csi-tx）・受信機（csi-rx）・送受を兼�
 src/csikit/       PC 側。cli（入口）・ports（ポートと WHO）・pairing（PAIRSET）・control（CH・TXPS・PAIRCLEAR）・flash・doctor・io・meta・packed（SD の詰めた形式）ほか
 scripts/          記録・取り込み・圧縮・配布用 .bin の作成
 examples/meta/    メタデータの雛形と記入例（テストもここを読む）
+examples/layouts/ 配置（機を置いた場所）の記入例
 examples/tutorial/ チュートリアルの図を作る実機なしの例
 tests/            テスト（実機の代わりに偽の M5Stack Basic tests/fake_boards.py を使う）
 docs/tutorial/    初学者向けのチュートリアル（ADR 0007）

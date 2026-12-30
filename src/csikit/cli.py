@@ -41,12 +41,15 @@ from csikit import (
     flash,
     group,
     io,
+    layout,
     merge,
     mesh,
     meta,
     pairing,
+    place,
     ports,
     reception,
+    sessions,
 )
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
@@ -241,14 +244,6 @@ def cmd_flash_group(args: argparse.Namespace) -> int:
         tell_roster(done[0], plan.roster)
     print("次は uv run csikit mesh status")
     return 0
-
-
-def node_number(text: str) -> int:
-    """機番号の引数（``N2`` か ``2``）."""
-    digits = text.upper().removeprefix("N")
-    if not digits.isdecimal() or not 1 <= int(digits) <= group.MAX_NODES:
-        raise argparse.ArgumentTypeError(f"機番号は N1〜N{group.MAX_NODES}: {text}")
-    return int(digits)
 
 
 def choose_group(gid: str | None, others: Sequence[ports.Board]) -> group.Group:
@@ -579,7 +574,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
                        "（番号の一覧は uv run csikit merge）")
     try:
         result = merge.merge(merge.choose(found[args.sid]), args.sid)
-    except merge.MergeError as e:
+        merge.place(result, layout.load_all(args.layouts),
+                    lambda sid: sessions.read_layout(args.meta_dir, sid), args.out)
+    except (merge.MergeError, ValueError) as e:
         raise CliError(str(e)) from e
     text = list(merge.report(result))
     print("\n".join(text))
@@ -834,7 +831,7 @@ def build_parser() -> argparse.ArgumentParser:
                        ("replace", "つないだ 1 台を、その番号の機と交換する")):
         m = mesh_sub.add_parser(name, help=text)
         if name == "replace":
-            m.add_argument("node", type=node_number, help="交換する機番号（例: N2）")
+            m.add_argument("node", type=place.node_number, help="交換する機番号（例: N2）")
         m.add_argument("--port", help="足す基板のポート（既定: グループに入っていない 1 台）")
         m.add_argument("--gid", help="グループの番号（既定: つないだほかの機か、控えから決める）")
         m.add_argument("--node-bin", type=Path,
@@ -843,7 +840,7 @@ def build_parser() -> argparse.ArgumentParser:
         m.add_argument("--yes", action="store_true", help="書き込みの確認を聞かない")
         m.set_defaults(func=cmd_mesh_add)
     m = mesh_sub.add_parser("remove", help="1 台をグループから外す（その機の登録と鍵も消える）")
-    m.add_argument("node", type=node_number, help="外す機番号（例: N3）")
+    m.add_argument("node", type=place.node_number, help="外す機番号（例: N3）")
     m.add_argument("--gid", help="グループの番号（既定: つないだ機から決める）")
     m.add_argument("--yes", action="store_true", help="確認を聞かない")
     m.set_defaults(func=cmd_mesh_remove)
@@ -873,7 +870,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="取り込んだ記録のフォルダ（既定: %(default)s）")
     p.add_argument("--out", type=Path, default=Path("data/processed"),
                    help="表と報告の書き出し先（既定: %(default)s）")
+    p.add_argument("--layouts", type=Path, default=layout.DEFAULT_DIR,
+                   help="配置の置き場（既定: %(default)s）")
+    p.add_argument("--meta-dir", type=Path, default=place.META_DIR,
+                   help="メタデータの置き場（既定: %(default)s）")
     p.set_defaults(func=cmd_merge)
+
+    place.add_parser(sub)
 
     p = sub.add_parser("unpair", help="つながっている M5Stack Basic の組（相手の MAC と鍵）を消す")
     p.add_argument("--yes", action="store_true", help="確認を聞かない")
@@ -891,7 +894,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         code: int = args.func(args)
     except (CliError, control.ControlError, pairing.PairError, group.GroupError,
-            flash.FlashError, FileNotFoundError, OSError) as e:
+            layout.LayoutError, flash.FlashError, FileNotFoundError, OSError) as e:
         print(f"エラー: {e}", file=sys.stderr)
         return 1
     return code

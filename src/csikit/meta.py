@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeGuard
 
-from csikit import io
+from csikit import io, merge
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -31,6 +31,7 @@ else:  # pragma: no cover  Python 3.10 は tomli（pyproject で条件付きの�
     import tomli as tomllib
 
 SCHEMA_VERSION = 1
+SESSION_SCHEMA_VERSION = 2  # グループの記録（sid ごとに 1 つ。src/csikit/sessions.py）
 META_SUFFIX = ".toml"
 TEMPLATE_NAME = "TEMPLATE.toml"
 TODO = "TODO"  # 未記入（点検で数える）
@@ -79,11 +80,22 @@ def load_meta(path: str | Path) -> Meta:
         ValueError: TOML として読めない場合。
     """
     path = Path(path)
-    text = path.read_text(encoding="utf-8")
+    try:
+        return loads_meta(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from e
+
+
+def loads_meta(text: str) -> Meta:
+    """メタデータの文字を読む.
+
+    Raises:
+        ValueError: TOML として読めない場合。
+    """
     try:
         data: Meta = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
-        raise ValueError(f"{path}: TOML として読めません: {e}") from e
+        raise ValueError(f"TOML として読めません: {e}") from e
     return data
 
 
@@ -225,6 +237,27 @@ def _table_array(problems: list[str], meta: Meta, key: str, *,
     return list(value)
 
 
+def _check_placement(problems: list[str], placement: dict[str, Any]) -> None:
+    """配置の表（schema=1）を確かめる."""
+    _check(problems, "placement.room", placement.get("room"), "str")
+    _check(problems, "placement.tx_rx_distance_m", placement.get("tx_rx_distance_m"), "positive")
+    if "line_of_sight" in placement:
+        _check(problems, "placement.line_of_sight", placement["line_of_sight"], "bool")
+    if "photos" in placement:
+        _check(problems, "placement.photos", placement["photos"], "list", placeholder_ok=False)
+    for i, node in enumerate(_table_array(problems, placement, "nodes", required=False)):
+        _check(problems, f"placement.nodes[{i}].name", node.get("name"), "str")
+
+
+def _check_session(problems: list[str], meta: Meta) -> None:
+    """グループの記録だけにある項目（schema=2）を確かめる."""
+    _check(problems, "layout", meta.get("layout"), "str", placeholder_ok=False)
+    for i, item in enumerate(_table_array(problems, meta, "files", required=True)):
+        for name, kind in (("node", "int"), ("name", "str"), ("start", "str"),
+                           ("duration_sec", "number"), ("rows", "int"), ("sha256", "str")):
+            _check(problems, f"files[{i}].{name}", item.get(name), kind)
+
+
 def validate_meta(meta: Meta, expected_recording: str | None = None) -> list[str]:
     """メタデータの形を検証し、問題を列挙する（未記入の ``"TODO"`` は数えない）.
 
@@ -236,8 +269,10 @@ def validate_meta(meta: Meta, expected_recording: str | None = None) -> list[str
         問題の説明の一覧（空なら問題なし）。
     """
     problems: list[str] = []
-    if meta.get("schema") != SCHEMA_VERSION:
-        problems.append(f"schema: {SCHEMA_VERSION} が必要です: {meta.get('schema')!r}")
+    grouped = meta.get("schema") == SESSION_SCHEMA_VERSION
+    if meta.get("schema") not in (SCHEMA_VERSION, SESSION_SCHEMA_VERSION):
+        problems.append(f"schema: {SCHEMA_VERSION} か {SESSION_SCHEMA_VERSION} が必要です: "
+                        f"{meta.get('schema')!r}")
     for key in ("recording", "experiment", "label"):
         _check(problems, key, meta.get(key), "str", placeholder_ok=key != "recording")
     if expected_recording is not None and meta.get("recording") != expected_recording:
@@ -259,7 +294,7 @@ def validate_meta(meta: Meta, expected_recording: str | None = None) -> list[str
     devices = _table_array(problems, meta, "devices", required=True)
     for i, dev in enumerate(devices):
         key = f"devices[{i}]"
-        if dev.get("role") not in ROLES:
+        if not grouped and dev.get("role") not in ROLES:
             problems.append(f"{key}.role: {ROLES} のどれかが必要です: {dev.get('role')!r}")
         for name in ("name", "firmware"):
             _check(problems, f"{key}.{name}", dev.get(name), "str")
@@ -268,7 +303,7 @@ def validate_meta(meta: Meta, expected_recording: str | None = None) -> list[str
         if isinstance(mac, str) and mac not in PLACEHOLDERS and not MAC_PATTERN.fullmatch(mac):
             problems.append(f"{key}.mac: 小文字・コロン区切りの MAC が必要です: {mac!r}")
     roles = {dev.get("role") for dev in devices}
-    if devices and not set(ROLES) <= roles:
+    if devices and not grouped and not set(ROLES) <= roles:
         found = sorted(str(r) for r in roles)
         problems.append(f"devices: 送信機（tx）と受信機（rx）が 1 台ずつ以上必要です: {found}")
 
@@ -282,15 +317,10 @@ def validate_meta(meta: Meta, expected_recording: str | None = None) -> list[str
     _check(problems, "radio.mcs", radio.get("mcs"), "int")
     _check(problems, "radio.tx_rate_hz", radio.get("tx_rate_hz"), "positive")
 
-    placement = _table(problems, meta, "placement")
-    _check(problems, "placement.room", placement.get("room"), "str")
-    _check(problems, "placement.tx_rx_distance_m", placement.get("tx_rx_distance_m"), "positive")
-    if "line_of_sight" in placement:
-        _check(problems, "placement.line_of_sight", placement["line_of_sight"], "bool")
-    if "photos" in placement:
-        _check(problems, "placement.photos", placement["photos"], "list", placeholder_ok=False)
-    for i, node in enumerate(_table_array(problems, placement, "nodes", required=False)):
-        _check(problems, f"placement.nodes[{i}].name", node.get("name"), "str")
+    if grouped:
+        _check_session(problems, meta)
+    else:
+        _check_placement(problems, _table(problems, meta, "placement"))
 
     environment = _table(problems, meta, "environment")
     people = environment.get("people_in_room")
@@ -301,7 +331,7 @@ def validate_meta(meta: Meta, expected_recording: str | None = None) -> list[str
     for i, subject in enumerate(_table_array(problems, meta, "subjects", required=False)):
         _check(problems, f"subjects[{i}].id", subject.get("id"), "str")
 
-    for i, seg in enumerate(_table_array(problems, meta, "segments", required=True)):
+    for i, seg in enumerate(_table_array(problems, meta, "segments", required=not grouped)):
         key = f"segments[{i}]"
         s, e = seg.get("start_sec"), seg.get("end_sec")
         _check(problems, f"{key}.start_sec", s, "number", placeholder_ok=False)
@@ -552,18 +582,25 @@ def read_capture_info(csv_path: str | Path) -> CaptureInfo:
     )
 
 
-def _segments_from_marks(info: CaptureInfo, label: str) -> list[dict[str, Any]]:
-    """区間を作る。印がなければ全体を 1 区間、あれば区間を区切る印ごとに分ける."""
-    cuts = [(t, m) for m, t in info.marks if m in ACTIVITY_MARKS]
+def segments_from_marks(marks: list[tuple[str, float]], duration_sec: float,
+                        label: str) -> list[dict[str, Any]]:
+    """区間を作る。印がなければ全体を 1 区間、あれば区間を区切る印ごとに分ける.
+
+    Args:
+        marks: (ラベル, 記録の始まりからの時刻 [sec])。
+        duration_sec: 記録時間 [sec]。
+        label: 記録のラベル。
+    """
+    cuts = [(t, m) for m, t in marks if m in ACTIVITY_MARKS]
     default = label if label in ACTIVITY_MARKS else TODO
     if not cuts:
-        return [{"start_sec": 0.0, "end_sec": info.duration_sec, "activity": default,
+        return [{"start_sec": 0.0, "end_sec": duration_sec, "activity": default,
                  "where": TODO}]
     segments = []
     if cuts[0][0] > 0:
         segments.append({"start_sec": 0.0, "end_sec": cuts[0][0], "activity": TODO,
                          "where": TODO})
-    for (t, activity), nxt in zip(cuts, [*cuts[1:], (info.duration_sec, "")], strict=True):
+    for (t, activity), nxt in zip(cuts, [*cuts[1:], (duration_sec, "")], strict=True):
         if nxt[0] > t:
             segments.append({"start_sec": t, "end_sec": nxt[0], "activity": activity,
                              "where": TODO})
@@ -671,7 +708,7 @@ def draft_from_capture(csv_path: str | Path, experiment: str = TODO,
         "environment": base.get("environment") or {"people_in_room": TODO,
                                                    "other_activity": TODO},
         "subjects": base.get("subjects") or [{"id": TODO, "role": TODO}],
-        "segments": _segments_from_marks(info, label),
+        "segments": segments_from_marks(info.marks, info.duration_sec, label),
         "events": events,
         "quality": {
             "rate_hz": _parse_number(summary.get("rate_hz")),
@@ -691,6 +728,9 @@ def write_draft(csv_path: str | Path, meta_dir: str | Path, experiment: str = TO
                 base_path: str | Path | None = None) -> Path:
     """記録ファイルの下書きを ``<meta_dir>/<記録名>.toml`` に書く（既存のファイルは上書きしない）.
 
+    グループの記録は ``<meta_dir>/<sid>.toml`` の 1 つにまとめる（もうあれば、
+    そのファイルの分を足す）。
+
     Args:
         csv_path: 記録ファイル。
         meta_dir: メタデータの置き場。
@@ -706,6 +746,11 @@ def write_draft(csv_path: str | Path, meta_dir: str | Path, experiment: str = TO
         ValueError: 記録ファイルや ``base_path`` が不正な場合。
     """
     csv_path = Path(csv_path)
+    if csv_path.exists() and merge.session_of(csv_path) is not None:
+        from csikit import sessions  # sessions がこのモジュールを使うため、ここで読む
+
+        return sessions.write_draft(csv_path, Path(meta_dir), experiment,
+                                    load_meta(base_path) if base_path is not None else None)
     out = Path(meta_dir) / f"{io.recording_name(csv_path)}{META_SUFFIX}"
     if out.exists():
         raise FileExistsError(f"既にあります（上書きしません）: {out}")
@@ -774,12 +819,22 @@ def check_dirs(raw_dir: str | Path, meta_dir: str | Path) -> CheckReport:
         点検の結果。
     """
     report = CheckReport()
-    raw = {io.recording_name(p) for suffix in io.RAW_SUFFIXES
-           for p in Path(raw_dir).glob(f"*{suffix}")}
+    paths = {io.recording_name(p): p for suffix in io.RAW_SUFFIXES
+             for p in Path(raw_dir).glob(f"*{suffix}")}
+    raw = set(paths)
     metas = {p.stem: p for p in Path(meta_dir).glob(f"*{META_SUFFIX}") if p.name != TEMPLATE_NAME}
     report.checked = len(raw)
-    report.missing = sorted(raw - set(metas))
-    report.orphans = sorted(set(metas) - raw)
+    listed, sids = set(), set()  # sid ごとのメタデータに入っているファイルと、その sid
+    for name in set(metas) - raw:
+        try:
+            files = load_meta(metas[name]).get("files", [])
+        except (OSError, ValueError):
+            continue  # 読めない理由は、下の点検で出す
+        here = {f.get("name") for f in files if isinstance(f, dict)} & raw
+        listed |= here
+        sids |= {name} if here else set()
+    report.missing = sorted(raw - set(metas) - listed)
+    report.orphans = sorted(set(metas) - raw - sids)
     for name in sorted(metas):
         errors, todos = check_meta_file(metas[name])
         if errors:
