@@ -228,7 +228,7 @@ GitHub は、プログラムを置いておく**共有のクラウドフォル�
 git を使う場合（Windows は先に git を入れます: `winget install --id Git.Git -e`、または https://git-scm.com から）:
 
 ```sh
-git clone --branch v0.1.1 https://github.com/shunan-u-lab/m5stack-csi-kit.git
+git clone --branch v0.1.2 https://github.com/shunan-u-lab/m5stack-csi-kit.git
 cd m5stack-csi-kit
 uv sync
 uv tool install esptool
