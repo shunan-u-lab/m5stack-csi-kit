@@ -1,4 +1,4 @@
-// CSI の送受を兼ねる機（csi-node・docs/decisions/0010 の段階 3-2 まで）。
+// CSI の送受を兼ねる機（csi-node・docs/decisions/0010 の段階 3-3 まで）。
 //
 // 全機が同じファームで、100 Hz の CSI 用の電波を出しながら、グループの他の機の電波を受けて CSI をシリアルに
 // 1 行ずつ出す。ルーター・親機は使わない（ESP-NOW のブロードキャスト・固定チャンネル・固定レート）。
@@ -26,7 +26,7 @@
 //   CH <1-13>          全機のチャンネルを変える（全機が揃えば NVS に残る）
 //   ROLE TX|RX|BOTH    CSI 用の電波を出すか・CSI を出力するか（NVS に残る）
 //   STEP AUTO|1|2|4|8  保存を省く段（再起動で AUTO）
-//   SLOT ON|OFF        一巡の決まった時刻に送るか（再起動で ON。OFF は自分の 10 ms ごと）
+//   SLOT ON|OFF        一巡の決まった時刻に送るか（再起動で ON。OFF は送り始めを乱数でずらし、自分の 10 ms ごと）
 //   TXP <2-20>         この機の送信出力の上限 [dBm]（再起動で既定に戻る）
 //   GROUPSET … / GROUPCLEAR   グループの登録・削除（再起動する）
 //   MSTART / MSTOP     全機の SD の記録を始める / 止める（ボタン A / B と同じ）
@@ -34,7 +34,8 @@
 //   TIME <日時> <UTC からの差 秒> / WIFISET … / WIFICLEAR   日時・NTP の Wi-Fi（node_time.h）
 //   SDLS・SDGET・SDRM・SDINFO・SDROTATE・SDEVENTS・SDFMT PACK|CSV   この機の SD（node_rec.h）
 //   REBOOT / WDTTEST   再起動 / ウォッチドッグの試験
-//   試験用のビルドだけ（CSI_NODE_TEST=1）: RATE <Hz>・REPLAY・FORGE・MUTE <秒>・LATE <ms>・REPLAYSTOP <秒>・SDFAULT <回数>
+//   試験用のビルドだけ（CSI_NODE_TEST=1）: RATE <Hz>・REPLAY・FORGE・MUTE <秒>・LATE <ms>・REPLAYSTOP <秒>・SDFAULT <回数>・
+//   SLOT SAME（全機が同じ時刻に送る。わざとぶつける）
 //
 
 #include <Arduino.h>
@@ -799,11 +800,16 @@ constexpr uint32_t SENDER_STACK = 3072;  // [byte]
 constexpr UBaseType_t SENDER_PRIORITY = 5;
 constexpr BaseType_t SENDER_CORE = 1;    // Wi-Fi のタスクはコア 0
 
-// 送り方は 2 つ:
+// 送り方:
 // - 順番（SLOT ON。既定）: 共通の時計の一巡（10 ms）ごとに、機ごとに決まった時刻に 1 発送る
-// - 自由（SLOT OFF）: 自分の 10 ms ごとに送る（段階 3-1 までの送り方。比べるために残す）
+// - 自由（SLOT OFF）: 自分の 10 ms ごとに送る（段階 3-1 までの送り方。比べるために残す）。
+//   切り替えるたびに送り始めを乱数でずらす。ずらさないと、順番の時刻をほぼそのまま引き継ぎ
+//   （機どうしの進み方の差は 100 万分の数）、比べても違いが出ない
+// - 同時（SLOT SAME。試験用のビルドだけ）: 全機が一巡の同じ時刻に送る（わざとぶつける）
 
-static volatile bool g_slot_on = true;
+enum class SlotMode : uint8_t { OFF, ON, SAME };
+static volatile SlotMode g_slot_mode = SlotMode::ON;
+static volatile uint32_t g_free_shift_ms = 0;  // 自由に送り始める前に待つ時間 [ms]（0 = 済み）
 static volatile uint32_t g_round_late = 0;   // 遅れて次の一巡に入ったので、送らずに飛ばした数
 static TaskHandle_t g_sender = nullptr;
 static esp_timer_handle_t g_slot_timer = nullptr;
@@ -866,12 +872,19 @@ static void sender_task(void *arg) {
   uint32_t carry_us = 0;
   for (;;) {
     uint32_t round = 0;
-    const bool by_slot = g_slot_on && g_send_interval_us == csi_clock::ROUND_US;
+    const SlotMode mode = g_slot_mode;
+    const bool by_slot = mode != SlotMode::OFF && g_send_interval_us == csi_clock::ROUND_US;
     if (by_slot) {
-      const bool go = wait_slot(slot, &round);
+      const bool go = wait_slot(mode == SlotMode::SAME ? 0 : slot, &round);
       wake = xTaskGetTickCount();
       if (!go) continue;
     } else {
+      if (g_free_shift_ms != 0) {
+        vTaskDelay(pdMS_TO_TICKS(g_free_shift_ms));
+        g_free_shift_ms = 0;
+        wake = xTaskGetTickCount();
+        carry_us = 0;
+      }
       // 1 ms に満たない端数は次に繰り越し、平均の回数を合わせる
       carry_us += g_send_interval_us;
       vTaskDelayUntil(&wake, carry_us / US_PER_TICK);
@@ -996,6 +1009,11 @@ static void print_header(Print &out) {
              "mcs,cwb,stbc,sgi,first_word_invalid,ltf,len,hex*crc32\n");
 }
 
+static const char *slot_name() {
+  const SlotMode mode = g_slot_mode;
+  return mode == SlotMode::ON ? "on" : mode == SlotMode::OFF ? "off" : "same";
+}
+
 // どの記録の一部かを示す行（SD のファイルの見出しと、記録を始めるときのシリアル）
 static void print_session(Print &out, const char *source) {
   char mac[13];
@@ -1004,7 +1022,7 @@ static void print_session(Print &out, const char *source) {
              "source=%s uptime_ms=%lu usb_step=%u sd_step=%u slot=%s time_source=%s fw=%s\n",
              (unsigned long)g_rec.sid, g_group.cfg.gid, g_group.cfg.node, mac, (unsigned long)g_group.boot,
              (unsigned long)g_rec.epoch, g_rec.by, source, (unsigned long)millis(), g_step, g_sd_step,
-             g_slot_on ? "on" : "off",              node_time::source_name(), CSI_FW_VERSION);
+             slot_name(), node_time::source_name(), CSI_FW_VERSION);
 }
 
 static void print_file_header(Print &out, const char *source, int32_t start_in_ms) {
@@ -2010,14 +2028,31 @@ static void command_step(const char *arg) {
   note_printf("# ack cmd=STEP step=%u sd_step=%u auto=%u\n", g_step, g_sd_step, g_step_auto ? 1u : 0u);
 }
 
-// 送り方を変える（再起動で ON）
+// 送り方を変える（再起動で ON）。記録中は断る（送り方は記録の見出しに 1 回だけ書くため）
 static void command_slot(const char *arg) {
-  if (strcmp(arg, "ON") != 0 && strcmp(arg, "OFF") != 0) {
+  SlotMode mode = SlotMode::ON;
+  if (strcmp(arg, "OFF") == 0) {
+    mode = SlotMode::OFF;
+#if CSI_NODE_TEST
+  } else if (strcmp(arg, "SAME") == 0) {
+    mode = SlotMode::SAME;
+#endif
+  } else if (strcmp(arg, "ON") != 0) {
     note_printf("# err cmd=SLOT reason=bad_arg\n");
     return;
   }
-  g_slot_on = strcmp(arg, "ON") == 0;
-  note_printf("# ack cmd=SLOT slot=%s\n", g_slot_on ? "on" : "off");
+  if (g_rec.rec != 0) {
+    note_printf("# err cmd=SLOT reason=recording\n");
+    return;
+  }
+  uint32_t shift_ms = 0;
+  if (mode == SlotMode::OFF) {
+    constexpr uint32_t ROUND_MS = csi_clock::ROUND_US / 1000;
+    shift_ms = 1 + esp_random() % ROUND_MS;  // 1〜10 ms（一巡の中のどこからでも始まる）
+  }
+  g_free_shift_ms = shift_ms;
+  g_slot_mode = mode;
+  note_printf("# ack cmd=SLOT slot=%s shift_ms=%lu\n", slot_name(), (unsigned long)shift_ms);
 }
 
 static void command_tx_power(const char *arg) {

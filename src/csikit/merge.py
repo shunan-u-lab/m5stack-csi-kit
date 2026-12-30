@@ -47,6 +47,7 @@ Mapping = Callable[[F64], F64]
 
 US_PER_SEC = 1_000_000
 SEND_INTERVAL_US = 10_000  # 100 Hz（受けた記録の無い端を延ばすときだけ使う）
+ROUND_US = 10_000  # 一巡の長さ [us]
 QUIET_US = US_PER_SEC  # 1 発も届かない時間がこれを超えたら、報告に書く [us]
 EDGE_US = 100_000  # 区間の端として数えない幅 [us]
 CUT_US = 3 * US_PER_SEC  # 途切れた所から、一覧を失っていても不思議のない幅 [us]
@@ -144,6 +145,7 @@ class NodeLog:
     # 基板の共通の時計: (起動, 受信時刻, 共通の時刻 [us], 時計の番号)。合わせ終えた後の分だけ
     syncs: list[tuple[int, int, int, str]] = field(default_factory=list)
     clocks: list[tuple[int, int, int]] = field(default_factory=list)  # (起動, 受信時刻, 日時 [ms])
+    slots: set[str] = field(default_factory=set)  # 送り方（on = 順番・off = 自由・same = 同時）
 
     def written(self) -> dict[int, int]:
         """起動ごとの、ファイルにある CSI の行の数."""
@@ -269,6 +271,8 @@ class _Reader:
             self.active, self.part = False, None
             return
         self.step = int(kv[f"{self.log.where}_step"])
+        if "slot" in kv:
+            self.log.slots.add(kv["slot"])
         source, boot = kv["source"], int(kv["boot"])
         if source == "rotate" and self.part is not None and boot == self.boot:
             return
@@ -640,6 +644,8 @@ class Merged:
     rounds: Rounds | None = None  # 一巡の番号の無い記録では None
     drift_us: tuple[float, float] | None = None  # 基板の時計どうしのずれ（99 %・最大）[us]
     mesh_clocks: int = 0  # 記録の中の、基板の共通の時計の数（1 のはず）
+    # 送った機 → 一巡の中で電波が届いた時刻の中央値 [us]（基板の共通の時計で測る）
+    phases: dict[int, float] = field(default_factory=dict)
 
     @property
     def unexplained(self) -> int:
@@ -945,7 +951,8 @@ def merge(files: dict[int, list[Path]], sid: str) -> Merged:
                   missing=[_missing(n, copies, tl, origin) for n in sorted(members - set(logs))],
                   marks=_marks(logs, tl, origin),
                   rounds=_rounds(logs, tl, sorted(paths), origin, end) if len(clocks) < 2 else None,
-                  drift_us=_drift(logs, tl) if len(clocks) == 1 else None, mesh_clocks=len(clocks))
+                  drift_us=_drift(logs, tl) if len(clocks) == 1 else None, mesh_clocks=len(clocks),
+                  phases=_phases(logs) if len(clocks) == 1 else {})
 
 
 def _rounds(logs: dict[int, NodeLog], tl: Timeline, paths: list[tuple[int, int]], origin: float,
@@ -1002,6 +1009,29 @@ def _drift(logs: dict[int, NodeLog], tl: Timeline) -> tuple[float, float] | None
     if not gaps or not len(all_gaps := np.concatenate(gaps)):
         return None
     return float(np.percentile(all_gaps, 99)), float(all_gaps.max())
+
+
+def _phases(logs: dict[int, NodeLog]) -> dict[int, float]:
+    """送った機ごとに、一巡の中のどの時刻に届いたか [us]（受けた行が最も多い機で測る）.
+
+    受けた機が記録中に合わせていた共通の時計（``# sync``）で受信時刻を読み替える。
+    """
+    best: dict[int, tuple[int, float]] = {}
+    for log in logs.values():
+        for boot in {s[0] for s in log.syncs}:
+            pts = sorted((t, mesh) for b, t, mesh, _ in log.syncs if b == boot)
+            x = np.array([p[0] for p in pts], np.float64)
+            shift = np.array([p[1] for p in pts], np.float64) - x
+            for tx in np.unique(log.tx):
+                t = log.rx[(log.boots == boot) & (log.tx == tx)].astype(np.float64)
+                t = t[(t >= x[0]) & (t <= x[-1])]
+                if len(t) <= best.get(int(tx), (0, 0.0))[0]:
+                    continue
+                turn = 2 * np.pi * ((t + np.interp(t, x, shift)) % ROUND_US) / ROUND_US
+                mid = np.angle(np.exp(1j * turn).mean())  # 一巡の境目をまたぐので、円の上で平均する
+                off = np.median(np.angle(np.exp(1j * (turn - mid))))
+                best[int(tx)] = len(t), float((mid + off) / (2 * np.pi) * ROUND_US % ROUND_US)
+    return {tx: at for tx, (_, at) in sorted(best.items())}
 
 
 def _wall_clock(logs: dict[int, NodeLog], tl: Timeline, origin: float) -> datetime | None:
@@ -1137,6 +1167,25 @@ def load_path(path: str | Path, tx: int, rx: int) -> io.RxCapture:
 # ---- 報告 --------------------------------------------------------------------
 
 
+SLOT_NAMES = {"on": "順番", "off": "自由", "same": "同時（試験）"}
+
+
+def _slot_lines(m: Merged) -> Iterable[str]:
+    """送り方の行（見出しに無い版の記録では出さない）."""
+    slots = {n: log.slots for n, log in sorted(m.logs.items()) if log.slots}
+    if not slots:
+        return
+    names = {n: "と".join(SLOT_NAMES.get(s, s) for s in sorted(v)) for n, v in slots.items()}
+    if len(set().union(*slots.values())) == 1:
+        yield f"送り方: {next(iter(names.values()))}"
+    else:
+        yield ("送り方が揃っていない: " + "・".join(f"N{n} {x}" for n, x in names.items())
+               + "（記録中に再起動した機は、順番に戻る）")
+    if m.phases:
+        yield ("  一巡の中で届いた時刻の中央値: "
+               + "・".join(f"N{n} {at / 1000:.1f} ms" for n, at in m.phases.items()))
+
+
 def report(m: Merged) -> Iterable[str]:
     """人が読む報告の行."""
     start = m.start.isoformat(timespec="milliseconds") if m.start else "日時不明"
@@ -1202,6 +1251,7 @@ def report(m: Merged) -> Iterable[str]:
         yield f"  1 発も記録に無い一巡（送った機ごと）: {silent}"
         if turn.twice:
             yield f"  同じ番号の行が 2 つ以上ある: {turn.twice}"
+    yield from _slot_lines(m)
     for t, label, ev in m.marks:
         yield f"印 {t:.3f} 秒  {label}（{ev}）"
     yield f"説明のつかない差: {m.unexplained}"

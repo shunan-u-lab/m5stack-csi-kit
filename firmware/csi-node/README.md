@@ -2,7 +2,7 @@
 
 **開発中（`v0.2.0`）。** 全機が 100 Hz で電波を出しながら、グループの他の機の電波を受けて CSI を出します。
 どの 1 台で操作しても、全機の SD の記録が同時に始まり・止まり・印が付きます。
-設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 3-2（全機共通の時計と一巡の番号 `round`）までです。
+設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 3-3（全機共通の時計・一巡の番号 `round`・送る順番）までです。
 1 対 1 で使うなら、今までどおり [csi-tx](../csi-tx/README.md)・[csi-rx](../csi-rx/README.md) を使ってください。両者は混ぜて使えません。
 
 ## 使い方
@@ -104,13 +104,14 @@ cap.time_sec   # 記録の始まりからの時刻。どの経路でも同じ時
 | `CH <1-13>` | 全機のチャンネルを変える。1 台でも了解しなければ変えない（`reason=no_ack missing=<機番号>`）。全機が揃うと NVS に残り、次の起動はそのチャンネルから始まる |
 | `ROLE TX\|RX\|BOTH` | 電波を出すか・CSI を出力するか（NVS に残る） |
 | `STEP AUTO\|1\|2\|4\|8` | 保存を省く段。`round` がその倍数の行だけを出す（送った機の時計が違う間は連番で決める。再起動で AUTO） |
-| `SLOT ON\|OFF` | 一巡の決まった時刻に送るか（再起動で ON）。OFF は自分の 10 ms ごとに送る。比べるための命令で、全機に 1 台ずつ送る |
+| `SLOT ON\|OFF` | 一巡の決まった時刻に送るか（再起動で ON）。OFF は送り始めを乱数でずらし（応答の `shift_ms`）、自分の 10 ms ごとに送る。比べるための命令で、全機に 1 台ずつ送る。記録中は変えられない（`reason=recording`） |
 | `TXP <2-20>` | この機の送信出力の上限 [dBm]（再起動で既定の 19.5 dBm に戻る。`TXP 20` では、機によって 17.75〜19.5 dBm になり、既定に戻るとは限らない） |
 | `GROUPSET …`・`GROUPCLEAR` | グループの登録・削除（再起動する。`GROUPSET` は `csikit` が送る） |
 | `REBOOT`・`WDTTEST` | 再起動・ウォッチドッグの試験 |
 
 試験用のビルド（`pio run -e m5stack-basic-test`。配らない）には、`RATE <10-1000>`（送る回数）、`REPLAY`（直前の制御を流し直す）、
-`FORGE`（署名の違う命令を送る）、`MUTE <秒>`（圏外のまね）、`LATE <ms>`（送る処理の遅れのまね）、`REPLAYSTOP <秒>`（録音した停止を流す）、`SDFAULT <回数>`（SD の失敗のまね）が入ります。
+`FORGE`（署名の違う命令を送る）、`MUTE <秒>`（圏外のまね）、`LATE <ms>`（送る処理の遅れのまね）、`REPLAYSTOP <秒>`（録音した停止を流す）、`SDFAULT <回数>`（SD の失敗のまね）、
+`SLOT SAME`（全機が同じ時刻に送る。わざとぶつける）が入ります。
 
 ## 出力
 
@@ -143,10 +144,10 @@ CSI の行は [csi-rx](../csi-rx/README.md) の `format=3` に、`<seq>` の次�
 
 ## まだ無いもの
 
-送る順番を既定にするかの最終判断（段階 3-3。仕組みは入っている）・一覧の電波での配布（段階 3-4）。
+一覧の電波での配布（段階 3-4）。
 
 ## 動作確認の状況
 
-M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)・[段階 3-1](../../docs/test-log/2026-12-29-stage3-ledger-merge.md)・[段階 3-2](../../docs/test-log/2026-12-29-stage3-2-clock-round.md)）。
+M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29〜30・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)・[段階 3-1](../../docs/test-log/2026-12-29-stage3-ledger-merge.md)・[段階 3-2](../../docs/test-log/2026-12-29-stage3-2-clock-round.md)・[段階 3-3](../../docs/test-log/2026-12-30-stage3-3-slot-compare.md)）。
 **未確認:** `STARTING`・`SAVING` の見え方、電源を切る・カードを抜く・部屋の外へ持ち出す、NTP、
 4 台以上、1 時間以上の連続、USB につながない機、Windows・Mac。
