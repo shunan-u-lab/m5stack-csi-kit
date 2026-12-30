@@ -2,7 +2,7 @@
 
 **開発中（`v0.2.0`）。** 全機が 100 Hz で電波を出しながら、グループの他の機の電波を受けて CSI を出します。
 どの 1 台で操作しても、全機の SD の記録が同時に始まり・止まり・印が付きます。
-設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 3-4（共通の時計・送る順番に加え、機番号の一覧の電波での配布）までです。
+設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 4（機番号の一覧の電波での配布に加え、機を置いた場所の登録）までです。
 1 対 1 で使うなら、今までどおり [csi-tx](../csi-tx/README.md)・[csi-rx](../csi-rx/README.md) を使ってください。両者は混ぜて使えません。
 
 ## 使い方
@@ -85,6 +85,25 @@ SD のファイルは詰めた形式（`S0001.csb`。CSV の約 45 %）で、`sd
 - 記録中の時計のずれは約 0.1 ms です。解析では `csikit merge` が後からさらに細かく合わせます
 - 保存を省くとき（`STEP`）は `round` で決めるので、残した一巡には全経路の行が残ります（電波が届かなかった分を除く）
 
+### 機を置いた場所を残す（`csikit place`）
+
+記録の前でも後でもかまいません。測った座標は `data/layouts/L01.toml` に入り、`csikit merge` が距離として表に入れます。
+
+```sh
+uv run csikit place new                          # 順に答えて、今からの配置を作る（分からない値は -）
+uv run csikit place new --sid <sid>              # もう取った記録の、始まりからの配置を作る
+uv run csikit place new --from L01 --moved N2    # N2 だけ動かした。ほかの機は L01 のまま
+uv run csikit place show L01                     # 座標と、2 機ずつの距離
+uv run csikit place set <sid> L01                # 記録の配置を手で指定する（auto で元に戻す）
+```
+
+- **機を 1 台でも動かしたら、新しい配置を作ってください。** 測り間違いは `data/layouts/` のファイルを直し、まとめ直します
+- 記録には、始まりの時刻に有効だった配置が当たります。日時の無い記録には当たらないので、`place set` で指定します
+- 同じ配置の記録と、電波の強さが 3 dB 以上違う経路があると `merge` が知らせます。人や物の動きでも出ます
+
+記録の条件（目的・人数・区間など）は、記録 1 回につき 1 つの `data/meta/<sid>.toml` に書きます。取り込むと下書きができ、
+ほかの機の分は同じファイルに足されます。書いた欄は消えません（[ADR 0011](../../docs/decisions/0011-session-metadata-and-layouts.md)）。
+
 ### 全機の記録を 1 つにまとめる（`csikit merge`）
 
 `sd_fetch.py` で全機の SD を取り込んでから使います（USB だけに記録した機は、その記録を使います）。
@@ -100,6 +119,7 @@ SD のファイルは詰めた形式（`S0001.csb`。CSV の約 45 %）で、`sd
 from csikit import merge
 cap = merge.load_path("data/processed/<sid>.merged.parquet", tx=1, rx=2)   # N1 が送り N2 が受けた分
 cap.time_sec   # 記録の始まりからの時刻。どの経路でも同じ時計
+merge.load_layout("data/processed/<sid>.merged.parquet")   # 当てた配置（機ごとの座標 [m]）
 ```
 
 ## 命令（921600 bps・応答は `#` 行）
@@ -161,6 +181,6 @@ CSI の行は [csi-rx](../csi-rx/README.md) の `format=3` に、`<seq>` の次�
 
 ## 動作確認の状況
 
-M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29〜30・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)・[段階 3-1](../../docs/test-log/2026-12-29-stage3-ledger-merge.md)・[段階 3-2](../../docs/test-log/2026-12-29-stage3-2-clock-round.md)・[段階 3-3](../../docs/test-log/2026-12-30-stage3-3-slot-compare.md)・[段階 3-4](../../docs/test-log/2026-12-30-stage3-4-roster.md)）。
+M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29〜30・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)・[段階 3-1](../../docs/test-log/2026-12-29-stage3-ledger-merge.md)・[段階 3-2](../../docs/test-log/2026-12-29-stage3-2-clock-round.md)・[段階 3-3](../../docs/test-log/2026-12-30-stage3-3-slot-compare.md)・[段階 3-4](../../docs/test-log/2026-12-30-stage3-4-roster.md)・[段階 4](../../docs/test-log/2026-12-30-stage4-layouts.md)）。
 **未確認:** `STARTING`・`SAVING` の見え方、電源を切る・カードを抜く・部屋の外へ持ち出す、NTP、
 4 台以上、1 時間以上の連続、USB につながない機、Windows・Mac。

@@ -34,12 +34,16 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
 
 from csikit import io
 from csikit.reception import HEADER_LINES, USB_ROWS, WINDOW_LEN, UsbRows
+
+if TYPE_CHECKING:
+    from csikit.layout import Layout
 
 I64 = NDArray[np.int64]
 F64 = NDArray[np.float64]
@@ -56,9 +60,11 @@ BIN_US = 10 * US_PER_SEC  # 時計のずれを求める 1 点の幅 [us]
 MIN_COMMON = 20  # 時計合わせに要る共通の電波の数
 OUTLIER_US = 200.0  # ずれの線からこれ以上離れた組は使わない [us]
 SLOPE_KNOTS = 6  # 端の外へ延ばすときの傾きに使う点の数
-PARQUET_SCHEMA = "2"  # 表の形の版（2 = round の列がある）
-PARQUET_READABLE = ("1", PARQUET_SCHEMA)
+PARQUET_SCHEMA = "3"  # 表の形の版（2 = round の列がある、3 = distance_m の列と配置がある）
+PARQUET_READABLE = ("1", "2", PARQUET_SCHEMA)
+LEVEL_SHIFT_DB = 3.0  # 同じ配置の記録と、経路の平均 RSSI がこれ以上違えば知らせる [dB]（ADR 0011）
 CHUNK_ROWS = 65_536  # 表を書くときの 1 回分の行数
+MAX_NODE = 16  # 機番号の上限
 WRAP = 2**32  # rx_us の一周 [us]
 _KV = re.compile(r"(\w+)=(\S+)")
 _LIST = re.compile(r"# [rt]xlist node=\d+ boot=\d+ base=\d+ bits=[0-9a-f]{32}\s*")
@@ -145,6 +151,8 @@ class NodeLog:
     # 基板の共通の時計: (起動, 受信時刻, 共通の時刻 [us], 時計の番号)。合わせ終えた後の分だけ
     syncs: list[tuple[int, int, int, str]] = field(default_factory=list)
     clocks: list[tuple[int, int, int]] = field(default_factory=list)  # (起動, 受信時刻, 日時 [ms])
+    gid: str = ""  # グループ番号
+    power_dbm: float | None = None  # この機の送信出力の上限 [dBm]（見出しに無ければ None）
     slots: set[str] = field(default_factory=set)  # 送り方（on = 順番・off = 自由・same = 同時）
 
     def written(self) -> dict[int, int]:
@@ -271,6 +279,7 @@ class _Reader:
             self.active, self.part = False, None
             return
         self.step = int(kv[f"{self.log.where}_step"])
+        self.log.gid = kv.get("gid", "")
         if "slot" in kv:
             self.log.slots.add(kv["slot"])
         source, boot = kv["source"], int(kv["boot"])
@@ -304,6 +313,8 @@ class _Reader:
         if line.startswith("# tx id="):
             self.node_of[kv["mac"]] = int(kv["id"])
             log.members.add(int(kv["id"]))
+        elif line.startswith("# mac=") and "tx_power_dbm" in kv:
+            log.power_dbm = float(kv["tx_power_dbm"])
         elif line.startswith("# mesh session"):
             self.session(kv)
         elif self.part is None:
@@ -626,6 +637,17 @@ class Rounds:
     twice: int  # 同じ機の 2 発が、同じ番号になった数（決まった時刻に送るときは 0 のはず）
 
 
+@dataclass(frozen=True)
+class Shift:
+    """同じ配置の記録と比べて、電波の強さが変わった経路."""
+
+    tx: int
+    rx: int
+    level_dbm: float  # この記録の平均 RSSI [dBm]
+    usual_dbm: float  # 同じ配置の、ほかの記録の中央値 [dBm]
+    others: int  # 比べた記録の数
+
+
 @dataclass
 class Merged:
     """まとめた結果."""
@@ -646,6 +668,20 @@ class Merged:
     mesh_clocks: int = 0  # 記録の中の、基板の共通の時計の数（1 のはず）
     # 送った機 → 一巡の中で電波が届いた時刻の中央値 [us]（基板の共通の時計で測る）
     phases: dict[int, float] = field(default_factory=dict)
+    layout: Layout | None = None  # 当てた配置（``place`` が入れる）
+    layout_note: str = ""  # 配置の決め方か、決められない理由
+    shifts: list[Shift] = field(default_factory=list)  # 同じ配置の記録と強さの違う経路
+
+    @property
+    def gid(self) -> str:
+        """グループ番号."""
+        return next((log.gid for log in self.logs.values() if log.gid), "")
+
+    @property
+    def levels(self) -> dict[tuple[int, int], float]:
+        """経路 (送った機, 受けた機) ごとの平均 RSSI [dBm]."""
+        return {(int(tx), rx): float(log.rssi[log.tx == tx].mean())
+                for rx, log in self.logs.items() for tx in np.unique(log.tx)}
 
     @property
     def unexplained(self) -> int:
@@ -1058,6 +1094,77 @@ def _marks(logs: dict[int, NodeLog], tl: Timeline, origin: float) -> list[tuple[
     return sorted((at, label, ev) for ev, (_, at, label) in best.items())
 
 
+# ---- 配置 --------------------------------------------------------------------
+
+
+def _path_key(tx: int, rx: int) -> str:
+    """表の見出しに書く経路の名前."""
+    return f"{tx}>{rx}"
+
+
+def place(m: Merged, layouts: Sequence[Layout], chosen: Callable[[str], str],
+          folder: Path) -> None:
+    """記録に配置を当て、同じ配置の前の記録と電波の強さを比べる（m に入れる）.
+
+    比べる相手は、folder にある表のうち、同じグループ・同じ配置で、両方の機の送信出力が
+    この記録と同じもの。
+
+    Args:
+        m: まとめた結果。
+        layouts: すべての配置。
+        chosen: sid → メタデータの配置の指定（``auto`` か配置番号）。
+        folder: まとめた表のフォルダ。
+    """
+    from csikit import layout  # layout → meta → merge の順に読むため、ここで読む
+
+    m.layout, m.layout_note = layout.resolve(layouts, m.gid, m.start, chosen(m.sid))
+    if m.layout is None:
+        return
+    power = {str(n): log.power_dbm for n, log in m.logs.items()}
+    past: dict[str, list[float]] = defaultdict(list)
+    for path in sorted(folder.glob("*.merged.parquet")):
+        other = _levels_of(path)
+        if other is None or other["sid"] == m.sid or other["gid"] != m.gid:
+            continue
+        start = datetime.fromisoformat(other["start"]) if other["start"] else None
+        found, _ = layout.resolve(layouts, m.gid, start, chosen(other["sid"]))
+        if found is None or found.name != m.layout.name:
+            continue
+        for key, level in other["levels"].items():
+            tx = key.partition(">")[0]
+            if power.get(tx) == other["power"].get(tx):
+                past[key].append(level)
+    for (tx, rx), level in sorted(m.levels.items()):
+        if usual := past.get(_path_key(tx, rx)):
+            middle = float(np.median(usual))
+            if abs(level - middle) >= LEVEL_SHIFT_DB:
+                m.shifts.append(Shift(tx, rx, level, middle, len(usual)))
+
+
+def _levels_of(path: Path) -> dict[str, Any] | None:
+    """まとめた表の見出しから、経路ごとの強さを読む（無い版・読めない表は None）."""
+    import pyarrow.parquet as pq
+
+    try:
+        head = pq.read_schema(path).metadata or {}
+        values = {k: head[f"csikit.merge.{k}".encode()].decode()
+                  for k in ("sid", "gid", "start", "levels", "power")}
+        return {**values, "levels": json.loads(values["levels"]),
+                "power": json.loads(values["power"])}
+    except (KeyError, OSError, ValueError):  # pyarrow の例外（ArrowInvalid）は ValueError
+        return None
+
+
+def _layout_json(m: Merged) -> str:
+    """表の見出しに書く配置（当てていなければ空）."""
+    if (at := m.layout) is None:
+        return ""
+    return json.dumps({
+        "layout": at.name, "room": at.room, "origin": at.origin,
+        "nodes": {n: {"label": p.label, "x_m": p.x_m, "y_m": p.y_m, "z_m": p.z_m,
+                      "yaw_deg": p.yaw_deg} for n, p in at.nodes.items()}}, ensure_ascii=False)
+
+
 # ---- 書く・読む -----------------------------------------------------------------
 
 
@@ -1072,13 +1179,17 @@ def save(m: Merged, path: Path) -> int:
     列: t_us（記録の始まりから [us]）・tx・rx（機番号）・tx_boot・rx_boot・seq・round（一巡の番号。
     同じ番号の行が、同じ一巡の全経路。不明は -1）・rssi_dbm・
     noise_floor_dbm・channel・rx_us（受けた機の元の受信時刻）・
-    csi_re・csi_im（各 56 サブキャリア・周波数の昇順）。
+    distance_m（tx と rx の距離 [m]。配置が分からなければ null）・
+    csi_re・csi_im（各 56 サブキャリア・周波数の昇順）。配置そのものは見出しに JSON で入れる
+    （``load_layout`` で読む）。
 
     Raises:
         OSError: 書けない。
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
+
+    from csikit import layout  # layout → meta → merge の順に読むため、ここで読む
 
     pos = subcarrier_order()
     width = len(pos)
@@ -1096,11 +1207,14 @@ def save(m: Merged, path: Path) -> int:
               ("rx_boot", pa.uint32()), ("seq", pa.int64()), ("round", pa.int64()),
               ("rssi_dbm", pa.int8()),
               ("noise_floor_dbm", pa.int8()), ("channel", pa.uint8()), ("rx_us", pa.uint32()),
+              ("distance_m", pa.float32()),
               ("csi_re", pa.list_(pa.int8(), width)), ("csi_im", pa.list_(pa.int8(), width))]
     meta = {"schema": PARQUET_SCHEMA, "sid": m.sid, "start": m.start.isoformat() if m.start else "",
             "subcarrier_index": json.dumps(io.valid_subcarrier_index("htltf").tolist()),
             "clock": ",".join(sorted({x.method for x in m.timeline.links})),
-            "marks": json.dumps(m.marks)}
+            "marks": json.dumps(m.marks), "gid": m.gid, "layout": _layout_json(m),
+            "levels": json.dumps({_path_key(*k): round(v, 2) for k, v in m.levels.items()}),
+            "power": json.dumps({n: log.power_dbm for n, log in m.logs.items()})}
     schema = pa.schema([pa.field(n, t) for n, t in fields],
                        metadata={f"csikit.merge.{k}": v for k, v in meta.items()})
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1108,6 +1222,10 @@ def save(m: Merged, path: Path) -> int:
     names = {"tx": "tx", "tx_boot": "tx_boot", "rx_boot": "boots", "seq": "seq",
              "round": "turn", "rssi_dbm": "rssi",
              "noise_floor_dbm": "noise", "channel": "channel", "rx_us": "rx_raw"}
+    far = np.full((MAX_NODE + 1, MAX_NODE + 1), np.nan)  # 送った機・受けた機 → 距離 [m]
+    if m.layout is not None:
+        for a, b, d in layout.distances(m.layout):
+            far[a, b] = far[b, a] = np.nan if d is None else d
     with pq.ParquetWriter(tmp, schema, compression="zstd") as out:
         for lo in range(0, len(order), CHUNK_ROWS):
             o = order[lo:lo + CHUNK_ROWS]
@@ -1121,13 +1239,31 @@ def save(m: Merged, path: Path) -> int:
                 if len(rows):
                     csi[mine] = log.csi[rows].reshape(len(rows), -1, 2)[:, pos]
             cols = {**data, "rx": who[o], "t_us": np.round(t_us[o]).astype(np.int64)}
-            arrays = [pa.array(cols[n]).cast(t) for n, t in fields[:-2]]
+            gap = far[data["tx"], who[o]]
+            arrays = [pa.array(cols[n]).cast(t) for n, t in fields[:-3]]
+            arrays.append(pa.array(gap, mask=np.isnan(gap)).cast(pa.float32()))
             for c in (1, 0):  # 生の並びは [虚部, 実部]
                 flat = pa.array(csi[:, :, c].ravel())
                 arrays.append(pa.FixedSizeListArray.from_arrays(flat, width))
             out.write_table(pa.Table.from_arrays(arrays, schema=schema))
     tmp.replace(path)  # 書きかけのファイルを残さない
     return len(order)
+
+
+def load_layout(path: str | Path) -> dict[str, Any] | None:
+    """まとめた表から配置を読む（``nodes`` は機番号 → 座標 [m]。当てていなければ None）.
+
+    Raises:
+        OSError: 読めない。
+    """
+    import pyarrow.parquet as pq
+
+    text = (pq.read_schema(path).metadata or {}).get(b"csikit.merge.layout", b"").decode()
+    if not text:
+        return None
+    out: dict[str, Any] = json.loads(text)
+    out["nodes"] = {int(n): p for n, p in out["nodes"].items()}
+    return out
 
 
 def load_path(path: str | Path, tx: int, rx: int) -> io.RxCapture:
@@ -1186,6 +1322,25 @@ def _slot_lines(m: Merged) -> Iterable[str]:
                + "・".join(f"N{n} {at / 1000:.1f} ms" for n, at in m.phases.items()))
 
 
+def _layout_lines(m: Merged) -> Iterable[str]:
+    """配置の行（``place`` を通していなければ出さない）."""
+    if m.layout is None:
+        if m.layout_note:
+            yield (f"配置: 分からない（{m.layout_note}）。uv run csikit place new --sid {m.sid} で"
+                   f"登録するか、uv run csikit place set {m.sid} <配置番号>")
+        return
+    yield f"配置: {m.layout.name}（{m.layout_note}）  部屋 {m.layout.room}"
+    if gone := sorted(set(m.logs) - set(m.layout.nodes)):
+        yield f"  配置に無い機: {'・'.join(f'N{n}' for n in gone)}"
+    if m.shifts:
+        yield (f"  注意: 同じ配置のほかの記録と、電波の強さが {LEVEL_SHIFT_DB:g} dB 以上違う"
+               "経路がある。機を動かしたなら、新しい配置を登録する"
+               "（人や物の動きでも変わる）")
+        for s in m.shifts:
+            yield (f"    N{s.tx} → N{s.rx}: {s.level_dbm:.1f} dBm"
+                   f"（ほかの {s.others} 本の中央値 {s.usual_dbm:.1f} dBm）")
+
+
 def report(m: Merged) -> Iterable[str]:
     """人が読む報告の行."""
     start = m.start.isoformat(timespec="milliseconds") if m.start else "日時不明"
@@ -1228,7 +1383,9 @@ def report(m: Merged) -> Iterable[str]:
             heard = "・".join(f"N{t} から {c}" for t, c in sorted(gone.heard.items()) if c)
             line += f"。他の機の控えでは {gone.rows} 行書いていた（受けた数: {heard or 'なし'}）"
         yield line
+    yield from _layout_lines(m)
     yield "経路（送った機 → 受けた機）"
+    levels = m.levels
     for p in m.paths:
         if p.total == 0:
             yield f"  N{p.tx} → N{p.rx}: 電波が 1 つも無い"
@@ -1236,6 +1393,10 @@ def report(m: Merged) -> Iterable[str]:
         unsent = p.not_sent if p.tx_known else "不明（届かないに含む）"
         line = (f"  N{p.tx} → N{p.rx}: 行 {p.stored}/{p.total}"
                 f"  届かない {p.missed}（{p.missed / p.total:.1%}）  送っていない {unsent}")
+        if (p.tx, p.rx) in levels:
+            line += f"  RSSI {levels[p.tx, p.rx]:.1f} dBm"
+        if m.layout is not None and (d := m.layout.distance_m(p.tx, p.rx)) is not None:
+            line += f"  距離 {d:.2f} m"
         for name, v in (("省いた", p.skipped), ("失った", p.lost), ("途切れた直前・直後", p.cut),
                         ("矛盾", p.conflict), *p.gaps.items()):
             line += f"  {name} {v}" if v else ""

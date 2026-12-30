@@ -1,0 +1,27 @@
+# 記入例（架空の配置）。書式: docs/decisions/0011-session-metadata-and-layouts.md
+# 自分の配置は data/layouts/ に置く（uv run csikit place new で作れる）
+schema = 1
+layout = "L01"
+gid = "41d7"
+valid_from = "2026-01-01T11:30:00+09:00"
+room = "room-A"
+origin = "入口から見て左奥の床の角。x は窓側、y は廊下側、z は上"
+photos = []
+
+[[nodes]]
+node = 1
+label = "window"
+x_m = 1.2
+y_m = 3.4
+z_m = 0.7
+yaw_deg = 90
+surroundings = "木の机の上"
+
+[[nodes]]
+node = 2
+label = "door"
+x_m = 4.2
+y_m = 0.5
+z_m = 1.1
+yaw_deg = "unknown"
+surroundings = "金属の棚の上"

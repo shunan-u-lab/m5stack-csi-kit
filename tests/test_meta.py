@@ -84,7 +84,7 @@ def test_validate_reports_structural_problems() -> None:
     base = meta.load_meta(EXP01_STATIC)
     assert meta.validate_meta(base, "20260101-120000-static") == []
     cases = {
-        "schema": lambda m: m.update(schema=2),
+        "schema": lambda m: m.update(schema=3),
         "recording": lambda m: m.update(recording="other"),
         "time.start": lambda m: m["time"].update(start="2026-09-23T09:05:34"),  # タイムゾーンなし
         "devices": lambda m: m.update(devices=[m["devices"][0]]),  # 受信機がない

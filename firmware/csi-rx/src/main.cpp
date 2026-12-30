@@ -606,6 +606,7 @@ static void led_fatal_blink(uint32_t ms) {
 // 書く直前（同じ loop の中）。止めるのは loop の speaker_update（待たない）
 constexpr uint8_t SPEAKER_PIN = 25;
 constexpr uint8_t SPEAKER_LEDC_CH = 0;          // 液晶のバックライトは 7 番（M5GFX）なので重ならない
+constexpr uint8_t SPEAKER_DUTY_BITS = 10;       // duty の分解能 [bit]（ledcWriteTone と同じ）
 constexpr uint32_t SPEAKER_DUTY = 128;          // ledcWriteTone は 10 ビット（50% = 512）。1/8 で音量を下げる
 constexpr uint32_t BEEP_MARK_HZ = 2000;         // 印を記録した [Hz]
 constexpr uint32_t BEEP_MARK_MS = 120;          // [ms]
@@ -616,8 +617,11 @@ static bool g_beep_on = false;
 static uint32_t g_beep_until_ms = 0;
 
 static void speaker_init() {
+  // 鳴らさない（GPIO25 を浮かせると雑音が出る）。先に分解能を決める: 決める前の ledcWrite(0) は、
+  // ライブラリが「全部のビットが 1」と取り違えて duty を 1 にする。ESP.restart では前の音の高さが残り、小さく鳴り続けた
+  ledcSetup(SPEAKER_LEDC_CH, BEEP_NOT_REC_HZ, SPEAKER_DUTY_BITS);
   ledcAttachPin(SPEAKER_PIN, SPEAKER_LEDC_CH);
-  ledcWriteTone(SPEAKER_LEDC_CH, 0);  // 鳴らさない（GPIO25 を浮かせると雑音が出る）
+  ledcWrite(SPEAKER_LEDC_CH, 0);
 }
 
 static void speaker_beep(uint32_t freq_hz, uint32_t dur_ms) {

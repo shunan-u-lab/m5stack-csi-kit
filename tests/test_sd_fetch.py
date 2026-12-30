@@ -552,9 +552,10 @@ def test_packed_session_becomes_csv(tmp_path: Path) -> None:
     start = datetime.fromisoformat("2027-01-15T14:00:00.250+09:00").astimezone()
     assert path.name == f"{start:%Y%m%d-%H%M%S}-sd-{SID}-N01-S0001.csv"
     assert len(io.load_rx_csv(path).seq) == 50 and port.files == {}
-    draft = meta.load_meta(tmp_path / "meta" / f"{path.stem}.toml")
-    assert [(d["role"], d["name"], d["firmware"]) for d in draft["devices"]] == [
-        ("tx", "N2", "csi-node"), ("rx", "N1", "csi-node")]
+    draft = meta.load_meta(tmp_path / "meta" / f"{SID}.toml")
+    assert [(d["name"], d["firmware"]) for d in draft["devices"]] == [
+        ("N1", "csi-node"), ("N2", "csi-node")]
+    assert [(f["node"], f["name"], f["rows"]) for f in draft["files"]] == [(1, path.stem, 50)]
     assert draft["time"]["start"].split("+")[0].endswith(".250")
     assert meta.validate_meta(draft) == []
     port.files["S0001.csb"] = csb(1)  # もう取り込んである
