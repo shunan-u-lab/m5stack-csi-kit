@@ -62,11 +62,13 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 入れたら、**ターミナルを一度閉じて、開き直します**。`uv --version` で版が出れば入っています（uv の説明は [0-3](00_pc_basics.md#0-3-uv--このキット専用の部屋を用意する係)）。
 
 ```sh
-git clone https://github.com/shunan-u-lab/m5stack-csi-kit.git
+git clone --branch v0.1.2 https://github.com/shunan-u-lab/m5stack-csi-kit.git
 cd m5stack-csi-kit
 uv sync
 uv tool install esptool
 ```
+
+取るときに `detached HEAD` という英語の説明が出ますが、版を指定したときの正常な表示です。
 
 ### 5. M5Stack を Linux 側に渡す
 

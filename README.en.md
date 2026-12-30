@@ -36,11 +36,13 @@ The goal: with two M5Stack Basic boards, a PC and two USB cables — no router a
 Install [uv](https://docs.astral.sh/uv/), then:
 
 ```sh
-git clone https://github.com/shunan-u-lab/m5stack-csi-kit.git
+git clone --branch v0.1.2 https://github.com/shunan-u-lab/m5stack-csi-kit.git
 cd m5stack-csi-kit
 uv sync                        # Python and libraries
 uv tool install esptool        # flashing tool
 ```
+
+Git prints a note about a `detached HEAD`; that is normal when you clone a specific version.
 
 On Windows and macOS you may need a USB driver (the USB-serial chip of the M5Stack Basic is a CH9102 on newer units and a CP2104 on older ones).
 On Linux, join the group that may use serial ports (`dialout` on Debian/Ubuntu) and log in again.
@@ -51,7 +53,7 @@ On a **Chromebook**, turn on the Linux development environment and share the M5S
 ### 2. Get the firmware
 
 Download `csi-tx-m5stack-basic.bin` and `csi-rx-m5stack-basic.bin` from
-[Releases](https://github.com/shunan-u-lab/m5stack-csi-kit/releases) into `out/firmware/` (check them against `SHA256SUMS`).
+[the `v0.1.2` release](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.2) into `out/firmware/` (check them against `SHA256SUMS`).
 
 To build it yourself (if you want to change the firmware):
 
@@ -187,7 +189,7 @@ Most documents other than this README are in Japanese.
 
 If you use this kit in a paper or presentation, state the following so that readers can obtain the same measurement setup.
 
-- **Pin the version.** `main` keeps changing, so give the release tag you used (e.g. `v0.1.1`) or the commit hash.
+- **Pin the version.** `main` keeps changing, so give the release tag you used (e.g. `v0.1.2`) or the commit hash.
   "Cite this repository" on the repository page (generated from [CITATION.cff](CITATION.cff)) gives BibTeX and APA forms
 - **State the firmware version on the boards.** `fw=` in the output of `uv run csikit doctor` (both the transmitter and the receiver). It may differ from the PC-side version.
   It is also filled into `firmware_rev` of the metadata draft that `csikit record` writes (the transmitter's version only when the transmitter was connected to the PC while recording)

@@ -37,11 +37,13 @@ Wi-Fi CSI を研究する学生が、M5Stack Basic 2 台・PC・USB ケーブル
 [uv](https://docs.astral.sh/uv/) を入れてから:
 
 ```sh
-git clone https://github.com/shunan-u-lab/m5stack-csi-kit.git
+git clone --branch v0.1.2 https://github.com/shunan-u-lab/m5stack-csi-kit.git
 cd m5stack-csi-kit
 uv sync                        # Python とライブラリ
 uv tool install esptool        # 書き込みの道具
 ```
+
+取るときに `detached HEAD` という英語の説明が出ますが、版を指定したときの正常な表示です。
 
 Windows・Mac では USB ドライバが要ることがあります（M5Stack Basic の USB 変換チップは、新しい版が CH9102、古い版が CP2104）。
 Linux では、シリアルポートを使える集団（Debian・Ubuntu は `dialout`）に入ってからログインし直してください。
@@ -51,7 +53,7 @@ Debian・Ubuntu では、モニタの窓を出す部品も入れてください:
 
 ### 2. ファームウェアを用意する
 
-[Releases](https://github.com/shunan-u-lab/m5stack-csi-kit/releases) から `csi-tx-m5stack-basic.bin` と
+[`v0.1.2` のリリース](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.2) から `csi-tx-m5stack-basic.bin` と
 `csi-rx-m5stack-basic.bin` を取り、`out/firmware/` に置きます（`SHA256SUMS` で確かめられます）。
 
 自分でビルドする場合（ファームを変えたい人向け）:
@@ -186,7 +188,7 @@ docs/decisions/      設計の判断とその理由（ADR）
 
 論文・発表でこのキットを使ったときは、次を書くと、読み手が同じ計測の環境を手に入れられます。
 
-- **版を固定する。** `main` は変わり続けるので、使ったリリースのタグ（例: `v0.1.1`）かコミットのハッシュを書く。
+- **版を固定する。** `main` は変わり続けるので、使ったリリースのタグ（例: `v0.1.2`）かコミットのハッシュを書く。
   リポのページの「Cite this repository」（[CITATION.cff](CITATION.cff) から作られる）で、BibTeX・APA の形を写せる
 - **基板に入っていたファームの版を書く。** `uv run csikit doctor` の `fw=`（送信機・受信機の両方）。PC 側の版と同じとは限らない。
   `csikit record` が作るメタデータの下書きの `firmware_rev` にも入る（送信機の版は、送信機を PC につないで記録したときだけ）
