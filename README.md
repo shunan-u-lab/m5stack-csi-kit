@@ -34,14 +34,16 @@ Wi-Fi CSI を研究する学生が、M5Stack Basic 2 台・PC・USB ケーブル
 
 | 使い方 | 版 |
 |---|---|
-| **2 台**（送信機 1・受信機 1）で記録する | [`v0.1.1`](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.1) |
+| **2 台**（送信機 1・受信機 1）で記録する | [`v0.1.2`](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.2) |
 | 3 台以上で記録をそろえる | `v0.2.0` で開発する予定（**まだ使えません**。[設計の案](docs/decisions/0010-mesh-group-recording.md)） |
 
 `main` は開発中の内容に変わっていきます。**使うときは、版を指定して取ってください**（下の 1. の命令）。
-`v0.2.0` が出た後も `v0.1.1` は残り、同じ手順で使えます。
+`v0.2.0` が出た後も `v0.1.2` は残り、同じ手順で使えます。
 
 - ファームと PC 側の道具は、同じ版に揃えてください。手順書も、その版に入っているものを読んでください
-- 後の版で直した不具合は、`v0.1.1` には入りません
+- 後の版で直した不具合は、`v0.1.2` には入りません
+- `v0.1.1` 以前のファームは、使っているライブラリの配布が止まり、新しい環境では自分でビルドできません（リリースの `.bin` は使えます）。
+  `v0.1.2` はその取得先を直した版で、機能は `v0.1.1` と同じです
 
 ## はじめかた
 
@@ -50,7 +52,7 @@ Wi-Fi CSI を研究する学生が、M5Stack Basic 2 台・PC・USB ケーブル
 [uv](https://docs.astral.sh/uv/) を入れてから:
 
 ```sh
-git clone --branch v0.1.1 https://github.com/shunan-u-lab/m5stack-csi-kit.git
+git clone --branch v0.1.2 https://github.com/shunan-u-lab/m5stack-csi-kit.git
 cd m5stack-csi-kit
 uv sync                        # Python とライブラリ
 uv tool install esptool        # 書き込みの道具
@@ -66,7 +68,7 @@ Debian・Ubuntu では、モニタの窓を出す部品も入れてください:
 
 ### 2. ファームウェアを用意する
 
-[`v0.1.1` のリリース](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.1) から `csi-tx-m5stack-basic.bin` と
+[`v0.1.2` のリリース](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.2) から `csi-tx-m5stack-basic.bin` と
 `csi-rx-m5stack-basic.bin` を取り、`out/firmware/` に置きます（`SHA256SUMS` で確かめられます）。
 
 自分でビルドする場合（ファームを変えたい人向け）:
@@ -201,7 +203,7 @@ docs/decisions/      設計の判断とその理由（ADR）
 
 論文・発表でこのキットを使ったときは、次を書くと、読み手が同じ計測の環境を手に入れられます。
 
-- **版を固定する。** `main` は変わり続けるので、使ったリリースのタグ（例: `v0.1.1`）かコミットのハッシュを書く。
+- **版を固定する。** `main` は変わり続けるので、使ったリリースのタグ（例: `v0.1.2`）かコミットのハッシュを書く。
   リポのページの「Cite this repository」（[CITATION.cff](CITATION.cff) から作られる）で、BibTeX・APA の形を写せる
 - **基板に入っていたファームの版を書く。** `uv run csikit doctor` の `fw=`（送信機・受信機の両方）。PC 側の版と同じとは限らない。
   `csikit record` が作るメタデータの下書きの `firmware_rev` にも入る（送信機の版は、送信機を PC につないで記録したときだけ）

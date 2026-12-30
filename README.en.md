@@ -33,14 +33,16 @@ The goal: with two M5Stack Basic boards, a PC and two USB cables — no router a
 
 | Use | Version |
 |---|---|
-| Record with **two boards** (one transmitter, one receiver) | [`v0.1.1`](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.1) |
+| Record with **two boards** (one transmitter, one receiver) | [`v0.1.2`](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.2) |
 | Coordinated recording with three or more boards | Planned for `v0.2.0` (**not available yet**; [design proposal](docs/decisions/0010-mesh-group-recording.md), Japanese) |
 
 `main` will change as development continues, so **get a specific version** (the command in step 1).
-`v0.1.1` stays available and works the same way after `v0.2.0` is released.
+`v0.1.2` stays available and works the same way after `v0.2.0` is released.
 
 - Use the same version for the firmware and the PC-side tools, and read the documentation included in that version
-- Fixes made in later versions are not added to `v0.1.1`
+- Fixes made in later versions are not added to `v0.1.2`
+- The firmware of `v0.1.1` and earlier can no longer be built in a fresh environment, because a library it uses was removed from its registry (the released `.bin` files still work).
+  `v0.1.2` only changes where that library is downloaded from; its features are the same as `v0.1.1`
 
 ## Getting started
 
@@ -49,7 +51,7 @@ The goal: with two M5Stack Basic boards, a PC and two USB cables — no router a
 Install [uv](https://docs.astral.sh/uv/), then:
 
 ```sh
-git clone --branch v0.1.1 https://github.com/shunan-u-lab/m5stack-csi-kit.git
+git clone --branch v0.1.2 https://github.com/shunan-u-lab/m5stack-csi-kit.git
 cd m5stack-csi-kit
 uv sync                        # Python and libraries
 uv tool install esptool        # flashing tool
@@ -66,7 +68,7 @@ On a **Chromebook**, turn on the Linux development environment and share the M5S
 ### 2. Get the firmware
 
 Download `csi-tx-m5stack-basic.bin` and `csi-rx-m5stack-basic.bin` from
-[the `v0.1.1` release](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.1) into `out/firmware/` (check them against `SHA256SUMS`).
+[the `v0.1.2` release](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.2) into `out/firmware/` (check them against `SHA256SUMS`).
 
 To build it yourself (if you want to change the firmware):
 
@@ -202,7 +204,7 @@ Most documents other than this README are in Japanese.
 
 If you use this kit in a paper or presentation, state the following so that readers can obtain the same measurement setup.
 
-- **Pin the version.** `main` keeps changing, so give the release tag you used (e.g. `v0.1.1`) or the commit hash.
+- **Pin the version.** `main` keeps changing, so give the release tag you used (e.g. `v0.1.2`) or the commit hash.
   "Cite this repository" on the repository page (generated from [CITATION.cff](CITATION.cff)) gives BibTeX and APA forms
 - **State the firmware version on the boards.** `fw=` in the output of `uv run csikit doctor` (both the transmitter and the receiver). It may differ from the PC-side version.
   It is also filled into `firmware_rev` of the metadata draft that `csikit record` writes (the transmitter's version only when the transmitter was connected to the PC while recording)
