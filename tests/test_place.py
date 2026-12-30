@@ -159,7 +159,7 @@ def test_one_meta_for_all_files_in_any_order(tmp_path: Path) -> None:
         for p in paths:
             f = by_name[io.recording_name(p)]
             assert f["sha256"] == hashlib.sha256(p.read_bytes()).hexdigest()
-            assert f["rows"] == sum(x.startswith("CSI,") for x in p.read_text().splitlines())
+            assert f["rows"] == sum(x.startswith("CSI,") for x in p.read_text("ascii").splitlines())
     assert meta.check_dirs(tmp_path / "raw", tmp_path / "meta0").missing == []
     assert len(meta.check_dirs(tmp_path / "raw", tmp_path).missing) == 3
 
