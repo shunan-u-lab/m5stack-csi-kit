@@ -96,6 +96,7 @@ class Board:
     nodes: int = 0  # 登録された機の数（node だけ）
     boot: int = 0  # 起動回数（node だけ。登録のときの UNIX 秒から数える）
     boots: int = 0  # 登録してから何回目の起動か（node だけ）
+    roster: int = 0  # 使っている一覧の版（node だけ）
     duty: str = ""  # tx・rx・both（node だけ）
 
     @property
@@ -216,7 +217,8 @@ def parse_who(line: str, port: str = "", baud: int = 0) -> Board | None:
     return Board(port=port, baud=baud, role=role, mac=mac.lower(), peer_mac=peer.lower(),
                  paired=paired, fw=kv.get("fw", "unknown"), who=line.strip(),
                  gid=kv.get("gid", ""), node=_int(kv.get("node")), nodes=_int(kv.get("nodes")),
-                 boot=_int(kv.get("boot")), boots=_int(kv.get("boots")), duty=kv.get("do", ""))
+                 boot=_int(kv.get("boot")), boots=_int(kv.get("boots")),
+                 roster=_int(kv.get("roster")), duty=kv.get("do", ""))
 
 
 def _int(text: str | None) -> int:

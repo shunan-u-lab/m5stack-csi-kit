@@ -246,6 +246,10 @@ def check_group(boards: Sequence[ports.Board]) -> list[Check]:
         out.append(Check(Level.OK, "グループ",
                          f"番号 {joined[0].gid}・登録 {joined[0].nodes} 台のうち {len(joined)} 台が"
                          " USB にいる（電波で見えるかは csikit mesh status）"))
+    if len({b.gid for b in joined}) == 1 and len({b.roster for b in joined}) > 1:
+        rosters = "・".join(f"N{b.node} 版 {b.roster}" for b in joined)
+        out.append(Check(Level.INFO, "一覧", f"{rosters} で違う（電波が届けば、数秒で揃う。"
+                         "csikit mesh status で確かめる）"))
     if len({b.fw for b in nodes}) > 1:
         versions = "・".join(f"N{b.node} {b.fw}" for b in nodes)
         out.append(Check(Level.INFO, "版", f"{versions} で違う（揃えたほうがよい）"))

@@ -3,6 +3,8 @@
 - ``status``: ``MSTAT`` を送り、その 1 台から他の機が見えているかを読む
 - ``start``・``stop``・``mark``: 全機の SD の記録を始める・止める・印を付ける
   （どの 1 台に送っても全機に効く）
+- ``offer_roster``・``wait_roster``: 新しい一覧（機番号と MAC）を 1 台に渡し、
+  電波で全機に伝わるのを待つ
 - ``set_duty``: ``ROLE`` を送り、その 1 台が電波を出すか・CSI を出力するかを決める（基板に残る）
 
 チャンネルの変更は ``control.set_channel``（全機が了解したときだけ変わる）。
@@ -26,6 +28,8 @@ _NODE_PREFIX = "# mstat "
 UNKNOWN = "unknown"
 LABEL_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,24}")  # 印のラベル（ファームの MARK_LABEL_LEN）
 DEFAULT_LABEL = "mark"
+ROSTER_TIMEOUT_SEC = 20.0  # 新しい一覧が全機に伝わるのを待つ時間 [sec]（反映の再起動を含む）
+ROSTER_POLL_SEC = 1.0  # その間に様子を見る間隔 [sec]
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,8 @@ class NodeState:
     rssi_dbm: int
     sd: str = UNKNOWN  # no_card・ready・recording・error
     tx_power_dbm: float | None = None  # その機の送信出力の上限 [dBm]（分からなければ None）
+    roster: int = 0  # 使っている一覧の版（0 = 分からない）
+    listing: str = UNKNOWN  # same・old・new・differs（この 1 台の一覧と比べて）
 
     @property
     def loss_ratio(self) -> float:
@@ -61,6 +67,13 @@ class Status:
     sd: str = UNKNOWN  # この 1 台の SD
     now: str = "-"  # この 1 台の日時（知らなければ -）
     tx_power_dbm: float | None = None  # この 1 台の送信出力の上限 [dBm]
+    roster: int = 0  # この 1 台が使っている一覧の版
+    roster_next: int = 0  # 記録が止まるのを待っている、新しい一覧の版（0 = 無し）
+
+    def behind(self, roster: int) -> list[int]:
+        """一覧が ``roster`` より古い（か、分からない）機番号."""
+        own = [self.node] if self.roster < roster else []
+        return sorted(own + [p.node for p in self.peers if p.state != "ok" or p.roster < roster])
 
     @property
     def complete(self) -> bool:
@@ -83,7 +96,8 @@ def parse_node(line: str) -> NodeState | None:
         return NodeState(node=int(kv["node"]), state=kv["state"], heard_ms=int(kv["heard_ms"]),
                          frames=int(kv["frames"]), missing=int(kv["missing"]),
                          rssi_dbm=int(kv["rssi_dbm"]), sd=kv.get("sd", UNKNOWN),
-                         tx_power_dbm=_power(kv))
+                         tx_power_dbm=_power(kv), roster=int(kv.get("roster", 0)),
+                         listing=kv.get("list", UNKNOWN))
     except (KeyError, ValueError):
         return None
 
@@ -117,7 +131,9 @@ def status(board: ports.Board, opener: ports.Opener = ports.open_no_reset,
                       channel=int(reply.fields["channel"]), peers=tuple(peers),
                       recording=reply.fields.get("rec") == "1", sid=reply.fields.get("sid", ""),
                       sd=reply.fields.get("sd", UNKNOWN), now=reply.fields.get("now", "-"),
-                      tx_power_dbm=_power(reply.fields))
+                      tx_power_dbm=_power(reply.fields),
+                      roster=int(reply.fields.get("roster", 0)),
+                      roster_next=int(reply.fields.get("roster_next", 0)))
     except (KeyError, ValueError) as e:
         raise control.ControlError(f"{board.port}: MSTAT の応答を読めません") from e
 
@@ -170,6 +186,45 @@ def mark(board: ports.Board, label: str = DEFAULT_LABEL,
     if not LABEL_PATTERN.fullmatch(label):
         raise control.ControlError(f"印のラベルは英数字・_・- で 1〜24 文字: {label!r}")
     return control.send(board, f"MMARK {label}", opener, clock, sleep)
+
+
+def offer_roster(board: ports.Board, command: str,
+                 opener: ports.Opener = ports.open_no_reset,
+                 clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep) -> control.Reply:
+    """新しい一覧（``group.roster_command`` の行）を 1 台に渡す（その機が電波で全機に配る）.
+
+    Raises:
+        control.ControlError: csi-node でない・応答が無い。
+    """
+    _need_node(board)
+    return control.send(board, command, opener, clock, sleep)
+
+
+def wait_roster(board: ports.Board, roster: int, timeout_sec: float = ROSTER_TIMEOUT_SEC,
+                opener: ports.Opener = ports.open_no_reset,
+                clock: Callable[[], float] = time.monotonic,
+                sleep: Callable[[float], None] = time.sleep) -> Status | None:
+    """つないだ 1 台から見て、全機の一覧が ``roster`` 以上になるのを待つ.
+
+    一覧を反映する機は再起動するので、途中で答えないことがある（そのまま待つ）。
+    記録中は反映されないので、待たずに返す。
+
+    Returns:
+        最後に読めた様子（``behind`` で、まだ古い機が分かる）。1 回も読めなければ None。
+    """
+    deadline = clock() + timeout_sec
+    last: Status | None = None
+    while clock() < deadline:
+        try:
+            last = status(board, opener, clock, sleep)
+        except (control.ControlError, OSError):
+            sleep(ROSTER_POLL_SEC)
+            continue
+        if last.recording or not last.behind(roster):
+            break
+        sleep(ROSTER_POLL_SEC)
+    return last
 
 
 def set_duty(board: ports.Board, duty: str, opener: ports.Opener = ports.open_no_reset,

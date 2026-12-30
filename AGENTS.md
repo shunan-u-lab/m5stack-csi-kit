@@ -15,6 +15,7 @@ uv run python scripts/make_dist.py             # 書き込み用の .bin を out
 uv run csikit doctor                           # 実機の点検
 uv run csikit channel 6 / txpower 8 / unpair    # 受信機経由で 2 台に命令（src/csikit/control.py）
 uv run csikit flash --group / mesh status       # グループの登録・様子（src/csikit/group.py・mesh.py）
+uv run csikit mesh add / replace / remove      # 1 台だけつないで足す・交換・外す（ほかへは電波で伝わる）
 uv run csikit mesh start / stop / mark / check  # 全機の SD の記録・印・照合（src/csikit/mesh.py・reception.py）
 uv run csikit merge <sid>                      # 全機の記録を 1 つの表にまとめて照合（src/csikit/merge.py）
 ```

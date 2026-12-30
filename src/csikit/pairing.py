@@ -151,6 +151,28 @@ def wait_paired(board: ports.Board, want_peer: str,
     return last
 
 
+def wait_cleared(board: ports.Board,
+                 identify: Callable[[str], ports.Board | None] = ports.identify,
+                 clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep) -> ports.Board:
+    """登録を消して再起動するのを待ち、``WHO`` で確かめる.
+
+    Raises:
+        PairError: 時間内に消えない。
+    """
+    deadline = clock() + REBOOT_TIMEOUT_SEC
+    while clock() < deadline:
+        sleep(POLL_INTERVAL_SEC)
+        try:
+            found = identify(board.port)
+        except OSError:
+            continue  # 再起動の間は USB が付き直してポートが一瞬消えることがある
+        if found is not None and found.mac == board.mac and not found.paired:
+            return found
+    raise PairError(f"{board.port}: {REBOOT_TIMEOUT_SEC:.0f} 秒以内に登録が消えない"
+                    "（uv run csikit doctor で確かめる）")
+
+
 def pair(tx: ports.Board, rx: ports.Board, key: str | None = None,
          opener: ports.Opener = ports.open_no_reset,
          identify: Callable[[str], ports.Board | None] = ports.identify,

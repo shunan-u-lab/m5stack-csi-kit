@@ -29,6 +29,7 @@ PROGRAM = r"""
 using namespace csi_group;
 
 // 使い方: parse <自分の MAC> <引数> | fresh <boot> <ctr> <boot> <ctr>
+//         take <自分の MAC> <今の GROUPSET の引数> <届いた ROSTER の引数>
 //         step <送る機の数> <上限> | keep <seq> <step> | search <回> <前のチャンネル>
 int main(int argc, char **argv) {
   const char *cmd = argv[1];
@@ -47,6 +48,27 @@ int main(int argc, char **argv) {
     printf("ok gid=%04x node=%u roster=%u count=%u boot=%lu mask=%x me=%u stranger=%u key0=%02x",
            c.gid, c.node, c.roster, c.count, (unsigned long)boot, member_mask(c), node_of(c, mac),
            node_of(c, other), key[1]);
+    return 0;
+  }
+  if (strcmp(cmd, "take") == 0) {
+    uint8_t mac[MAC_LEN];
+    if (!parse_hex(argv[2], mac, MAC_LEN)) return 2;
+    Config now, want, out;
+    uint32_t boot = 0;
+    uint8_t key[KEY_LEN] = {};
+    if (parse(argv[3], mac, &now, &boot, key) != nullptr) return 2;
+    const char *reason = parse_roster(argv[4], &want);
+    if (reason != nullptr) {
+      printf("%s", reason);
+      return 0;
+    }
+    const char *names[] = {"old", "bad", "update", "leave"};
+    const Take take = take_roster(now, want, mac, &out);
+    printf("%s", names[static_cast<int>(take)]);
+    if (take == Take::UPDATE || take == Take::LEAVE) {
+      printf(" gid=%04x node=%u roster=%u count=%u mask=%x changed=%d", out.gid, out.node,
+             out.roster, out.count, member_mask(out), roster_digest(out) != roster_digest(now));
+    }
     return 0;
   }
   unsigned long v[4] = {};
@@ -85,6 +107,33 @@ def run(exe: Path, *args: object) -> str:
     """1 回呼んで出力を返す."""
     return subprocess.run([str(exe), *map(str, args)], check=True, capture_output=True, text=True,
                           encoding="utf-8", timeout=BUILD_TIMEOUT_SEC).stdout
+
+
+def test_take_roster(core: Path) -> None:
+    """新しい版の一覧だけを採り、番号の変更・自分が外れたことを見分ける."""
+    from csikit import group
+
+    now = f"41d7 2 3 1={M1},2={M2} {BOOT} {KEY}"
+    g = group.Group(gid="41d7", members={1: M1, 2: M2, 3: M3}, key=KEY, roster=4, boot_init=BOOT)
+    line = group.roster_command(g)
+    assert line.startswith("ROSTER ") and KEY not in line
+    assert run(core, "take", M2, now, line.removeprefix("ROSTER ")) == (
+        "update gid=41d7 node=2 roster=4 count=3 mask=7 changed=1")
+    assert run(core, "take", M2, now, f"4 1={M1},5={M2}") == (
+        "update gid=41d7 node=5 roster=4 count=2 mask=11 changed=1")
+    assert run(core, "take", M2, now, f"9 1={M1},2={M3}").startswith("leave ")
+    assert run(core, "take", M2, now, f"3 1={M1},3={M3}") == "old"
+    assert run(core, "take", M2, now, f"2 1={M1},2={M2}") == "old"
+
+
+@pytest.mark.parametrize(("arg", "reason"), [
+    ("4", "bad_args"), (f"0 1={M1},2={M2}", "bad_roster"), (f"65536 1={M1},2={M2}", "bad_roster"),
+    (f"4 1={M1}", "bad_members"), (f"4 1={M1},17={M2}", "bad_members"),
+    (f"4 1={M1},2={M1}", "duplicate"), (f"4 1={M1},1={M2}", "duplicate"),
+    (f"4 1={M1},2={M2} x", "bad_args")])
+def test_roster_line_is_checked(core: Path, arg: str, reason: str) -> None:
+    """形の違う ROSTER は、理由をつけて断る."""
+    assert run(core, "take", M2, f"41d7 2 3 1={M1},2={M2} {BOOT} {KEY}", arg) == reason
 
 
 def test_parse_accepts_what_the_pc_sends(core: Path) -> None:
