@@ -257,6 +257,33 @@ def test_rounds_are_counted_and_saved(tmp_path: Path) -> None:
     assert any("全 6 経路が揃った" in x for x in merge.report(m))
 
 
+def with_slots(slots: dict[int, str], folder: Path) -> merge.Merged:
+    """見出しに送り方を足した記録をまとめる."""
+    for n, sim in make(Plan(v4=True)).items():
+        sim.events = [(t, f"{x} slot={slots[n]}" if x.startswith("# mesh session") else x)
+                      for t, x in sim.events]
+        sim.save(folder)
+    return run(folder)
+
+
+def test_slot_mode_and_turn_times_are_reported(tmp_path: Path) -> None:
+    """送り方と、一巡の中で届いた時刻を報告に出す."""
+    m = with_slots({1: "on", 2: "on", 3: "on"}, tmp_path)
+    assert m.phases == {n: pytest.approx(n * 3000, abs=5) for n in (1, 2, 3)}
+    text = list(merge.report(m))
+    assert "送り方: 順番" in text
+    assert any("N1 3.0 ms・N2 6.0 ms・N3 9.0 ms" in x for x in text)
+
+
+def test_mixed_slot_modes_are_warned(tmp_path: Path) -> None:
+    """機ごとに送り方が違えば警告し、見出しに無い記録では何も出さない."""
+    m = with_slots({1: "off", 2: "on", 3: "off"}, tmp_path)
+    assert any("送り方が揃っていない: N1 自由・N2 順番・N3 自由" in x for x in merge.report(m))
+    for log in m.logs.values():
+        log.slots = set()
+    assert not any("送り方" in x for x in merge.report(m))
+
+
 def test_silent_node_is_left_out_of_rounds(tmp_path: Path) -> None:
     """受けるだけの機があっても、送った機の経路だけで一巡の揃い方を数える."""
     for sim in make(Plan(v4=True, unsent={3: set(range(4000))})).values():
