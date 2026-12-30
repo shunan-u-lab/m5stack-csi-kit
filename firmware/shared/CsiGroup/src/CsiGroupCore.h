@@ -2,6 +2,7 @@
 //
 // Arduino・ESP-IDF に頼らない（tests/test_group_core.py が PC の g++ でビルドして確かめる）。
 // - GROUPSET の引数の解釈（parse）
+// - 電波で届いた一覧を採るかの判定（take_roster）: 版が今より新しいときだけ
 // - 流し直しを捨てる判定（fresh）: 送り元の「起動回数＋通し番号」が、覚えている値より新しいか
 // - 保存を省く判定（keep・auto_step）: 連番が段（1・2・4・8）の倍数の行だけを残す
 #pragma once
@@ -82,6 +83,25 @@ inline char *next_token(char **rest, char sep) {
   return start;
 }
 
+// 「機番号=MAC,…」を読み、cfg の一覧と台数に入れる。成功なら nullptr、失敗なら理由。members は書き換わる。
+inline const char *parse_members(char *members, Config *cfg) {
+  unsigned long v = 0;
+  for (char *item = next_token(&members, ','); item != nullptr; item = next_token(&members, ',')) {
+    char *mac_hex = item;
+    const char *n_text = next_token(&mac_hex, '=');
+    if (!parse_uint(n_text, 1, MAX_NODES, &v)) return "bad_members";
+    uint8_t mac[MAC_LEN] = {};
+    if (!parse_hex(mac_hex, mac, MAC_LEN) || is_zero_mac(mac)) return "bad_members";
+    for (size_t i = 0; i < MAX_NODES; i++) {  // 同じ機番号・同じ MAC の重なり
+      if (memcmp(cfg->macs[i], mac, MAC_LEN) == 0) return "duplicate";
+    }
+    if (!is_zero_mac(cfg->macs[v - 1])) return "duplicate";
+    memcpy(cfg->macs[v - 1], mac, MAC_LEN);
+    cfg->count++;
+  }
+  return cfg->count < 2 ? "bad_members" : nullptr;  // 1 台ではグループにならない
+}
+
 // GROUPSET の引数を読む: <グループ番号 16 進 4 桁> <自分の機番号> <一覧の版> <機番号=MAC,…> <起動回数の初期値> <鍵>。
 // 自分の機番号の MAC が own_mac と一致することも確かめる（別の基板に送ったのを見つける）。
 // 成功なら nullptr、失敗なら理由（引数の中身は理由に含めない）。arg は書き換わる。
@@ -105,20 +125,8 @@ inline const char *parse(char *arg, const uint8_t own_mac[MAC_LEN], Config *cfg,
   c.node = static_cast<uint8_t>(v);
   if (!parse_uint(roster_text, 1, 0xFFFF, &v)) return "bad_roster";
   c.roster = static_cast<uint16_t>(v);
-  for (char *item = next_token(&members, ','); item != nullptr; item = next_token(&members, ',')) {
-    char *mac_hex = item;
-    const char *n_text = next_token(&mac_hex, '=');
-    if (!parse_uint(n_text, 1, MAX_NODES, &v)) return "bad_members";
-    uint8_t mac[MAC_LEN] = {};
-    if (!parse_hex(mac_hex, mac, MAC_LEN) || is_zero_mac(mac)) return "bad_members";
-    for (size_t i = 0; i < MAX_NODES; i++) {  // 同じ機番号・同じ MAC の重なり
-      if (memcmp(c.macs[i], mac, MAC_LEN) == 0) return "duplicate";
-    }
-    if (!is_zero_mac(c.macs[v - 1])) return "duplicate";
-    memcpy(c.macs[v - 1], mac, MAC_LEN);
-    c.count++;
-  }
-  if (c.count < 2) return "bad_members";  // 1 台ではグループにならない
+  const char *members_reason = parse_members(members, &c);
+  if (members_reason != nullptr) return members_reason;
   if (memcmp(c.macs[c.node - 1], own_mac, MAC_LEN) != 0) return "not_me";
   if (!parse_uint(boot_text, BOOT_INIT_MIN, 0xFFFFFFFEul, &v)) return "bad_boot";
   if (!parse_hex(key_hex, key, KEY_LEN)) return "bad_key";
@@ -142,6 +150,58 @@ inline uint16_t member_mask(const Config &cfg) {
     if (!is_zero_mac(cfg.macs[i])) mask |= static_cast<uint16_t>(1u << i);
   }
   return mask;
+}
+
+// ROSTER の引数を読む: <一覧の版> <機番号=MAC,…>。成功なら nullptr、失敗なら理由。arg は書き換わる。
+inline const char *parse_roster(char *arg, Config *cfg) {
+  char *rest = arg;
+  const char *roster_text = next_token(&rest, ' ');
+  char *members = next_token(&rest, ' ');
+  if (members == nullptr || next_token(&rest, ' ') != nullptr) return "bad_args";
+  Config c;
+  unsigned long v = 0;
+  if (!parse_uint(roster_text, 1, 0xFFFF, &v)) return "bad_roster";
+  c.roster = static_cast<uint16_t>(v);
+  const char *reason = parse_members(members, &c);
+  if (reason != nullptr) return reason;
+  *cfg = c;
+  return nullptr;
+}
+
+// 新しい一覧（want の roster・macs）を採るか。採るなら out に、自分の設定として置ける形で入れる。
+enum class Take : uint8_t {
+  OLD,     // 版が今と同じか古い（流し直しを含む）
+  BAD,     // 形が違う（2 台未満・同じ MAC の重なり）
+  UPDATE,  // 採る
+  LEAVE,   // 採る。自分が一覧から外れたので、登録を消して抜ける
+};
+inline Take take_roster(const Config &now, const Config &want, const uint8_t own_mac[MAC_LEN], Config *out) {
+  if (want.roster <= now.roster) return Take::OLD;
+  Config c = now;
+  c.roster = want.roster;
+  c.count = 0;
+  memcpy(c.macs, want.macs, sizeof(c.macs));
+  for (size_t i = 0; i < MAX_NODES; i++) {
+    if (is_zero_mac(c.macs[i])) continue;
+    c.count++;
+    for (size_t j = 0; j < i; j++) {
+      if (memcmp(c.macs[i], c.macs[j], MAC_LEN) == 0) return Take::BAD;
+    }
+  }
+  if (c.count < 2) return Take::BAD;
+  const uint8_t me = node_of(c, own_mac);
+  if (me != 0) c.node = me;
+  *out = c;
+  return me != 0 ? Take::UPDATE : Take::LEAVE;
+}
+
+// 一覧の要約（8 bit）。版が同じなのに中身の違う機を見つけるため、合図に載せる。
+inline uint8_t roster_digest(const Config &cfg) {
+  uint32_t h = 2166136261u;  // FNV-1a
+  for (size_t i = 0; i < MAX_NODES; i++) {
+    for (size_t j = 0; j < MAC_LEN; j++) h = (h ^ cfg.macs[i][j]) * 16777619u;
+  }
+  return static_cast<uint8_t>(h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24));
 }
 
 // 送り元ごとに覚える、最後に受け付けた制御パケットの番号。

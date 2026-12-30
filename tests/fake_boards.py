@@ -17,6 +17,7 @@ _TIME = re.compile(r"^TIME (\d+) (-?\d+)$")
 _CH = re.compile(r"^CH (\d+)$")
 _TXPS = re.compile(r"^TXPS (\S+)$")
 _GROUPSET = re.compile(r"^GROUPSET ([0-9a-f]{4}) (\d+) (\d+) (\S+) (\d+) ([0-9a-f]{32})$")
+_ROSTER = re.compile(r"^ROSTER (\d+) (\S+)$")
 TX_POWER_STEP_DBM = 0.25  # 送信出力の段 [dBm]（実物は指定より低い段に丸める）
 BOOT_NOISE = b"\xff"  # 起動の後に受け口に残る化けた 1 文字（2026-10-29 の実機: # err cmd=?WHO）
 
@@ -49,6 +50,9 @@ class FakeDevice:
     missing_nodes: str = "-"  # 電波で見えない機番号（MSTAT・CH の missing=）
     recording: bool = False
     no_card: str = "-"  # SD カードの無い機番号
+    roster: int = 0  # 一覧の版
+    air: list[FakeDevice] = field(default_factory=list, repr=False)  # 電波の届く範囲の機（自分も）
+    off: bool = False  # 電源が切れている（電波が届かない）
 
     @property
     def baud(self) -> int:
@@ -69,8 +73,8 @@ class FakeDevice:
             return (f"# who role=node mac={self.mac} channel={self.channel} format=4 "
                     f"tx_mac={self.peer} auth={auth} tx_power_dbm=19.50 fw={self.fw} "
                     f"paired={int(self.paired)} gid={self.gid} node={self.node} "
-                    f"nodes={len(self.members)} roster=1 boot={self.boot} boots=1 do={self.duty} "
-                    "reason=-")
+                    f"nodes={len(self.members)} roster={self.roster} "
+                    f"boot={self.boot} boots=1 do={self.duty} reason=-")
         if self.role == "tx":
             line = (f"[tx] who role=tx mac={self.mac} channel=11 auth={auth} "
                     f"tx_power_dbm=19.50 fw={self.fw}")
@@ -129,6 +133,18 @@ class FakeDevice:
             return [f"# ack cmd=TXPS want_dbm={want:.2f} dbm={self.tx_power_dbm:.2f} attempts=1"]
         return [f"{prefix} err cmd={line} reason=unknown"]  # 実物と同じく行をそのまま返す
 
+    def spread(self) -> None:
+        """自分の一覧を、同じ鍵を持つ、電波の届く古い機に渡す（合図を聞いた機が配る動きのまね）."""
+        gid, key, roster, members = self.gid, self.key, self.roster, dict(self.members)
+        for d in [*self.air, self]:
+            if d.off or d.gid != gid or d.key != key or (d.roster >= roster and d is not self):
+                continue
+            own = [n for n, mac in members.items() if mac == d.mac]
+            if own:
+                d.node, d.members, d.roster = own[0], dict(members), roster
+            else:
+                d.gid, d.node, d.members, d.key, d.boot, d.roster = "0000", 0, {}, None, 0, 0
+
     def handle_node(self, line: str) -> list[str]:
         """csi-node の命令に応答する（知らない命令は名前だけを返す。鍵の断片を返さない）."""
         name = line.split()[0]
@@ -143,23 +159,35 @@ class FakeDevice:
                 return ["# err cmd=GROUPSET reason=boot_not_newer"]
             self.gid, self.node, self.members = m.group(1), int(m.group(2)), members
             self.boot, self.key = int(m.group(5)) + 1, m.group(6)
+            self.roster = int(m.group(3))
+            self.spread()
             return ["# ack cmd=GROUPSET restarting"]
         if line == "GROUPCLEAR":
             self.gid, self.node, self.members, self.key, self.boot = "0000", 0, {}, None, 0
+            self.roster = 0
             return ["# ack cmd=GROUPCLEAR restarting"]
         if not self.paired:
             return [f"# err cmd={name} reason=no_key"]
+        if m := _ROSTER.match(line):
+            if int(m.group(1)) <= self.roster:
+                return [f"# err cmd=ROSTER reason=not_newer roster={self.roster}"]
+            self.roster = int(m.group(1))
+            self.members = {int(n): mac for n, mac in
+                            (item.split("=") for item in m.group(2).split(","))}
+            reply = f"# ack cmd=ROSTER roster={self.roster} nodes={len(self.members)}"
+            self.spread()
+            return [reply]
         gone = [] if self.missing_nodes == "-" else [int(n) for n in self.missing_nodes.split(",")]
         if line == "MSTAT":
             rows = [f"# mstat node={n} state={'never' if n in gone else 'ok'} "
                     f"heard_ms={-1 if n in gone else 120} frames={0 if n in gone else 990} "
                     f"missing={0 if n in gone else 10} restarts=0 boot={self.boot} rssi_dbm=-40 "
-                    f"tx_power_dbm={0 if n in gone else 19.5:.2f}"
+                    f"tx_power_dbm={0 if n in gone else 19.5:.2f} {self.peer_roster(n)}"
                     for n in self.members if n != self.node]
             return [*rows, f"# ack cmd=MSTAT node={self.node} nodes={len(self.members)} "
                            f"channel={self.channel} missing={self.missing_nodes} "
                            f"rec={int(self.recording)} sid=7f3a91c2 sd=ready now=- "
-                           "tx_power_dbm=17.75"]
+                           f"tx_power_dbm=17.75 roster={self.roster} roster_next=0"]
         if m := _CH.match(line):
             if gone:
                 return [f"# err cmd=CH reason=no_ack channel={m.group(1)} "
@@ -175,6 +203,13 @@ class FakeDevice:
             self.duty = line.split()[1].lower()
             return [f"# ack cmd=ROLE do={self.duty}"]
         return [f"# err cmd={name if name.isupper() else '?'} reason=unknown"]
+
+    def peer_roster(self, node: int) -> str:
+        """MSTAT の、他の機の一覧の欄."""
+        other = next((d for d in self.air if d.mac == self.members[node]), None)
+        roster = self.roster if other is None else other.roster
+        state = "same" if roster == self.roster else "old" if roster < self.roster else "new"
+        return f"roster={roster} roster_next=0 list={state}"
 
     def handle_recording(self, line: str) -> str:
         """記録の開始・停止・印に応答する."""

@@ -29,6 +29,7 @@
 //   SLOT ON|OFF        一巡の決まった時刻に送るか（再起動で ON。OFF は送り始めを乱数でずらし、自分の 10 ms ごと）
 //   TXP <2-20>         この機の送信出力の上限 [dBm]（再起動で既定に戻る）
 //   GROUPSET … / GROUPCLEAR   グループの登録・削除（再起動する）
+//   ROSTER <版> <機番号=MAC,…>  新しい一覧を電波で全機に配り、反映する（再起動する）
 //   MSTART / MSTOP     全機の SD の記録を始める / 止める（ボタン A / B と同じ）
 //   MMARK [ラベル]     全機の記録に印を付ける（ボタン C と同じ） / MCANCEL <印の番号>  印の取り消しを足す
 //   TIME <日時> <UTC からの差 秒> / WIFISET … / WIFICLEAR   日時・NTP の Wi-Fi（node_time.h）
@@ -149,15 +150,16 @@ struct __attribute__((packed)) DataPacket {
 };
 
 constexpr uint32_t CTRL_MAGIC = 0x47495343;  // "CSIG"
-constexpr uint16_t CTRL_VERSION = 7;         // 版 6（段階 3-2 の初め）より前・1 対 1 の版 2 とは形が違い、互いに無視する
+constexpr uint16_t CTRL_VERSION = 8;         // 版 7（段階 3-3）より前・1 対 1 の版 2 とは形が違い、互いに無視する
 enum CtrlCmd : uint8_t {
-  CTRL_HELLO = 1,      // 合図（arg = 今のチャンネル）
+  CTRL_HELLO = 1,      // 合図（arg = 今のチャンネル、ref = 使っている一覧の版 | 反映待ちの版 << 16）
   CTRL_CH_PREP = 2,    // 予告: このチャンネルに移れるか（arg = チャンネル、ref = 予告の番号）
   CTRL_CH_ACK = 3,     // 了解（arg = 予告した機番号、ref = 予告の番号）
   CTRL_CH_COMMIT = 4,  // 実行（ref = 予告の番号）
   CTRL_CH_ABORT = 5,   // 取りやめ（ref = 予告の番号）
   CTRL_MARK = 6,       // 印（body = MarkBody。初めて受けた機は 1 回だけ中継する）
   CTRL_MARK_ACK = 7,   // 印の受領（arg = 印を付けた機番号、body = MarkBody）
+  CTRL_ROSTER = 8,     // 機番号と MAC の一覧（arg = 一覧の版、body = RosterBody）。登録の無い機からも受ける
 };
 constexpr size_t BODY_LEN = 136;  // [byte]
 // 帳簿: 送り元が送った数・受けた数・書いた行数の累計（ADR 0010 の 7）。聞いた機が控えとして自分の記録に書く
@@ -187,7 +189,7 @@ struct __attribute__((packed)) StateBody {
   uint8_t hop;
   uint8_t clock_ref;      // 時計の基準の機の番号（255 = 知らない）
   uint8_t clock_ref_age;  // その消息の古さ [0.1 秒]
-  uint8_t reserved;
+  uint8_t roster_digest;  // 使っている一覧の要約
   Ledger ledger;
 };
 static_assert(sizeof(StateBody) == BODY_LEN, "StateBody");
@@ -203,6 +205,11 @@ struct __attribute__((packed)) MarkBody {
   uint8_t reserved[BODY_LEN - 16 - MARK_LABEL_LEN];  // 0 を入れる
 };
 static_assert(sizeof(MarkBody) == BODY_LEN, "MarkBody");
+struct __attribute__((packed)) RosterBody {
+  uint8_t macs[MAX_NODES][csi_group::MAC_LEN];  // 機番号 - 1 の位置（全部 0 = いない）
+  uint8_t reserved[BODY_LEN - MAX_NODES * csi_group::MAC_LEN];  // 0 を入れる
+};
+static_assert(sizeof(RosterBody) == BODY_LEN, "RosterBody");
 struct __attribute__((packed)) CtrlPacket {
   uint32_t magic;
   uint16_t version;
@@ -322,6 +329,9 @@ constexpr UBaseType_t CTRL_QUEUE_DEPTH = 32;
 static QueueHandle_t g_ctrl_queue = nullptr;
 static csi_group::Last g_last[MAX_NODES];     // 受信コールバックだけが読み書きする
 static volatile uint32_t g_seen_boot[MAX_NODES] = {};  // 署名を確かめた起動回数（loop が NVS に写す）
+static volatile uint16_t g_roster_heard = 0;     // 最後に電波で聞いた一覧の版と、その時刻 [ms]
+static volatile uint32_t g_roster_heard_ms = 0;
+static volatile bool g_roster_asked = false;     // 古い一覧の機が、新しい一覧を求めている
 // チャンネルの変更（自分が始めたとき）
 static volatile uint32_t g_ack_ref = 0;       // 待っている予告の番号（0 = 待っていない）
 static volatile uint16_t g_ack_mask = 0;      // 了解した機
@@ -585,23 +595,50 @@ static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t type) {
   remember_seq({pkt->rx_ctrl.timestamp, d.seq, d.boot, d.round, node, false, same_clock});
 }
 
+// 一覧の配布。足されたばかりの機はこちらの一覧に無いので、送り元の MAC では断らない。
+// 確かめるのは署名と版（版は増えるだけなので、流し直しは「古い版」として捨てられる）
+static void on_roster(const CtrlPacket &c) {
+  if (c.version != CTRL_VERSION || c.gid != g_group.cfg.gid || c.node < 1 || c.node > MAX_NODES ||
+      !csi_auth::verify(g_group.key, reinterpret_cast<const uint8_t *>(&c), CTRL_SIGNED_LEN, c.tag)) {
+    g_ctrl_bad++;
+    return;
+  }
+  if (c.arg < g_group.cfg.roster) {  // 採らない。送り元が古いままなら、新しい一覧を送り返す（送る間隔は限る）
+    g_ctrl_replay++;
+    g_roster_asked = true;
+    return;
+  }
+  g_ctrl_ok++;
+  g_roster_heard = c.arg;
+  g_roster_heard_ms = millis();
+  if (c.arg == g_group.cfg.roster) return;
+  CtrlEvent ev = {c.node, c.cmd, c.arg, c.ref, c.boot, millis(), esp_timer_get_time(), {}};
+  memcpy(ev.body, c.body, sizeof(ev.body));
+  xQueueSend(g_ctrl_queue, &ev, 0);
+}
+
 // 制御パケット: 一覧 → 版・グループ → 署名 → 流し直し の順に確かめ、通ったものだけを loop に渡す
 static void on_espnow_recv(const uint8_t *mac, const uint8_t *data, int len) {
   if (mac == nullptr || data == nullptr || len < static_cast<int>(sizeof(uint32_t))) return;
   uint32_t magic = 0;
   memcpy(&magic, data, sizeof(magic));
   if (magic != CTRL_MAGIC || !g_group.ok || g_muted) return;
+  CtrlPacket c = {};
+  const bool whole = len == static_cast<int>(sizeof(c));
+  if (whole) memcpy(&c, data, sizeof(c));
+  if (whole && c.cmd == CTRL_ROSTER) {
+    on_roster(c);
+    return;
+  }
   const uint8_t node = csi_group::node_of(g_group.cfg, mac);
   if (node == 0 || node == g_group.cfg.node) {
     g_ctrl_unknown++;
     return;
   }
-  CtrlPacket c;
-  if (len != static_cast<int>(sizeof(c))) {
+  if (!whole) {
     g_ctrl_bad++;
     return;
   }
-  memcpy(&c, data, sizeof(c));
   if (c.version != CTRL_VERSION || c.gid != g_group.cfg.gid || c.node != node ||
       !csi_auth::verify(g_group.key, reinterpret_cast<const uint8_t *>(&c), CTRL_SIGNED_LEN, c.tag)) {
     g_ctrl_bad++;
@@ -1187,6 +1224,7 @@ static StateBody state_body() {
   b.hop = c.hop;
   b.clock_ref = c.ref;
   b.clock_ref_age = c.ref_age;
+  b.roster_digest = csi_group::roster_digest(g_group.cfg);
   b.mesh_us = c.mesh_us;
   b.start_us = g_rec.rec != 0 ? g_start_mesh : -1;
   return b;
@@ -1209,6 +1247,39 @@ static void send_packet(uint8_t cmd, uint16_t arg, uint32_t ref, const void *bod
 static void send_ctrl(uint8_t cmd, uint16_t arg, uint32_t ref) {
   const StateBody b = state_body();
   send_packet(cmd, arg, ref, &b);
+}
+
+// ---- 一覧（機番号と MAC）の配布 --------------------------------------------------
+// 合図に一覧の版を載せ、古い機を見つけた機が新しい一覧を送る。受けた機は、記録していなければ
+// 少し待って（ほかの機にも伝わるように）NVS に置き、再起動して反映する。記録中は止まるまで待つ。
+
+constexpr uint32_t ROSTER_BURST = 3;             // 新しい一覧を続けて送る回数
+constexpr uint32_t ROSTER_BURST_GAP_MS = 150;    // その間隔 [ms]
+constexpr uint32_t ROSTER_SPREAD_MS = 600;       // 受け取ってから反映するまで [ms]
+constexpr uint32_t ROSTER_RESEND_MS = 1000;      // 古い機がいるとき、送り直す間隔 [ms]
+constexpr uint32_t ROSTER_JITTER_MS = 200;       // 何台もが同時に送らないようにずらす幅 [ms]
+constexpr uint32_t ROSTER_LEAVE_WAIT_MS = 10000;  // 外された機が、ほかの機に伝わるのを待つ上限 [ms]
+static csi_group::Config g_next;           // 反映待ちの一覧
+static bool g_next_ok = false;
+static bool g_next_leave = false;          // 自分は外された（登録を消して抜ける）
+static uint32_t g_next_ms = 0;             // 反映まで待ち始めた時刻 [ms]
+static uint32_t g_roster_burst = 0;
+static uint32_t g_roster_sent_ms = 0;
+static uint32_t g_roster_due_ms = 0;       // 古い機のために送る時刻 [ms]（0 = 予定なし）
+static uint16_t g_roster_failed = 0;       // NVS に置けなかった版（書き直し続けない）
+
+static uint16_t best_roster() { return g_next_ok ? g_next.roster : g_group.cfg.roster; }
+
+static void send_hello() {
+  const uint32_t pending = g_next_ok ? g_next.roster : 0;
+  send_ctrl(CTRL_HELLO, g_channel, pending << 16 | g_group.cfg.roster);
+}
+
+static void send_roster(const csi_group::Config &cfg) {
+  RosterBody b = {};
+  memcpy(b.macs, cfg.macs, sizeof(b.macs));
+  send_packet(CTRL_ROSTER, cfg.roster, 0, &b);
+  g_roster_sent_ms = millis();
 }
 
 static void send_repeated(uint8_t cmd, uint16_t arg, uint32_t ref) {
@@ -1302,7 +1373,7 @@ static void command_channel(const char *arg) {
   while ((g_here_mask & want) != want && millis() - t0 < CH_VERIFY_MS) {
     if (millis() - hello_ms >= HELLO_INTERVAL_MS) {
       hello_ms = millis();
-      send_ctrl(CTRL_HELLO, g_channel, 0);
+      send_hello();
     }
     csi_boot::wait_ms(1);
   }
@@ -1318,7 +1389,7 @@ static void command_channel(const char *arg) {
 static void follow_channel(uint8_t ch, uint8_t from_node, const char *why) {
   const char *reason = apply_channel(ch);
   g_prep_node = 0;
-  send_ctrl(CTRL_HELLO, g_channel, 0);  // 始めた機がすぐ確かめられるように
+  send_hello();  // 始めた機がすぐ確かめられるように
   note_printf("# channel now=%u by=%u why=%s result=%s\n", g_channel, from_node, why,
               reason == nullptr ? "ok" : reason);
 }
@@ -1343,6 +1414,9 @@ struct PeerState {  // 他の機が合図で伝えてきた状態（loop だけ�
   uint8_t sd = 0;  // node_rec::Sd
   uint32_t copy_sid = 0;  // 最後に帳簿の控えを書いた記録と、その時刻 [ms]
   uint32_t copy_ms = 0;
+  uint16_t roster = 0;       // 使っている一覧の版（0 = まだ聞いていない）
+  uint16_t roster_next = 0;  // 反映待ちの版（0 = 無し）
+  uint8_t roster_digest = 0;
 };
 static PeerState g_peer_state[MAX_NODES];
 static uint32_t g_burst = 0;             // 合図をすぐに送る残りの回数
@@ -1508,6 +1582,24 @@ static void report_clock() {
               (unsigned long)g_round_late);
 }
 
+// 一覧を、ほかの機と重ならないように少しずらして送る（続けては送らない）
+static void schedule_roster() {
+  if (g_roster_due_ms != 0) return;
+  if (g_roster_sent_ms != 0 && millis() - g_roster_sent_ms < ROSTER_RESEND_MS) return;
+  g_roster_due_ms = (millis() + esp_random() % ROSTER_JITTER_MS) | 1u;
+}
+
+// 合図に載った一覧の版: 相手が古ければ一覧を送る。相手の方が新しければ、自分の古い一覧を送って知らせる
+// （外された機や、留守の間に番号の変わった機は、相手の一覧に無く、合図を読んでもらえないため）
+static void handle_roster_version(const CtrlEvent &ev, const StateBody &b) {
+  PeerState &p = g_peer_state[ev.node - 1];
+  p.roster = static_cast<uint16_t>(ev.ref);
+  p.roster_next = static_cast<uint16_t>(ev.ref >> 16);
+  p.roster_digest = b.roster_digest;
+  const uint16_t have = p.roster > p.roster_next ? p.roster : p.roster_next;
+  if (have != best_roster()) schedule_roster();
+}
+
 // 他の機の合図: 新しい記録の状態を採り、日時を受け取る
 static void handle_state(const CtrlEvent &ev) {
   StateBody b;
@@ -1516,6 +1608,7 @@ static void handle_state(const CtrlEvent &ev) {
   handle_clock(ev, b);
   g_peer_state[ev.node - 1].epoch = b.epoch;
   g_peer_state[ev.node - 1].sd = b.sd;
+  if (ev.cmd == CTRL_HELLO) handle_roster_version(ev, b);
   copy_ledger(ev, b);
   // 日時: 知らなければ受け取る。自分で知った機からは毎回受け取り直す（進み方の差をためない）
   if (b.time_src != 0 && !node_time::direct() && (!node_time::known() || b.time_src == 2)) {
@@ -1533,6 +1626,8 @@ static void handle_state(const CtrlEvent &ev) {
   next.rec = b.rec != 0 ? 1 : 0;
   next.by = b.by;
   if (!csi_rec::newer(next, g_rec)) return;
+  // 一覧の古い機の記録には加わらない（その機はこちらの電波を数えない。止まって一覧が揃ってから従う）
+  if (next.rec != 0 && g_peer_state[ev.node - 1].roster < g_group.cfg.roster) return;
   uint32_t start_at_ms = ev.rx_ms + b.start_in_ms;
   bool ready = false;
   const int64_t now = mesh_now(&ready);
@@ -1668,6 +1763,85 @@ static void poll_session() {
     write_ticket(s_resume ? "resume" : "start");
     s_resume = false;
   }
+}
+
+// 新しい一覧を受け取る（電波か、シリアルの ROSTER）。反映は poll_roster
+static csi_group::Take offer_roster(const csi_group::Config &want, uint8_t from) {
+  if (want.roster == g_roster_failed) return csi_group::Take::OLD;
+  csi_group::Config base = g_group.cfg;
+  base.roster = best_roster();
+  csi_group::Config next;
+  const csi_group::Take take = csi_group::take_roster(base, want, g_mac, &next);
+  if (take == csi_group::Take::OLD || take == csi_group::Take::BAD) return take;
+  g_next = next;
+  g_next_ok = true;
+  g_next_leave = take == csi_group::Take::LEAVE;
+  g_next_ms = millis();
+  g_roster_burst = ROSTER_BURST;  // 聞いた機もすぐに送る（始めた機から直接届かない機のため）
+  g_burst = STATE_BURST;
+  note_printf("# roster next=%u now=%u nodes=%u from=%u leave=%u recording=%u\n", next.roster,
+              g_group.cfg.roster, next.count, from, g_next_leave ? 1u : 0u, g_rec.rec);
+  return take;
+}
+
+// 新しい一覧にいて、まだ新しい版を持っていない（と合図で言っている）機
+static uint16_t roster_behind() {
+  uint16_t mask = 0;
+  const uint16_t want = csi_group::member_mask(g_next_ok ? g_next : g_group.cfg) & alive_mask();
+  for (uint8_t n = 1; n <= MAX_NODES; n++) {
+    const PeerState &p = g_peer_state[n - 1];
+    if ((want & node_bit(n)) != 0 && p.roster < best_roster() && p.roster_next < best_roster()) {
+      mask |= node_bit(n);
+    }
+  }
+  return mask;
+}
+
+static void poll_roster() {
+  if (!g_group.ok) return;
+  const uint32_t now = millis();
+  if (g_roster_asked) {
+    g_roster_asked = false;
+    schedule_roster();
+  }
+  if (g_roster_due_ms != 0 && static_cast<int32_t>(now - g_roster_due_ms) >= 0) {
+    g_roster_due_ms = 0;
+    // 待つ間にほかの機が同じ一覧を送っていたら、重ねて送らない
+    if (g_roster_heard != best_roster() || now - g_roster_heard_ms > ROSTER_JITTER_MS) {
+      send_roster(g_next_ok ? g_next : g_group.cfg);
+    }
+  }
+  if (!g_next_ok) return;
+  if (g_roster_burst > 0 && now - g_roster_sent_ms >= ROSTER_BURST_GAP_MS) {
+    g_roster_burst--;
+    send_roster(g_next);
+  }
+  // 記録と、その後始末（伝票・受領・ファイルを閉じる）が済むまで反映しない
+  if (g_rec.rec != 0 || g_open_sid != 0 || g_closing || g_receipt_due || g_ack_cmd != nullptr || g_joining) {
+    g_next_ms = now;
+    return;
+  }
+  if (now - g_next_ms < ROSTER_SPREAD_MS) return;
+  if (g_next_leave) {
+    const uint16_t behind = roster_behind();
+    if (behind != 0 && now - g_next_ms < ROSTER_LEAVE_WAIT_MS) {
+      if (now - g_roster_sent_ms >= ROSTER_RESEND_MS) send_roster(g_next);
+      return;
+    }
+    char missing[NODES_TEXT_LEN];
+    format_nodes(missing, sizeof(missing), behind);
+    const char *reason = csi_group::clear();
+    note_printf("# roster left roster=%u missing=%s result=%s\n", g_next.roster, missing,
+                reason == nullptr ? "ok" : reason);
+    if (reason == nullptr) csi_group::restart();
+  } else {
+    const bool ok = csi_group::save_config(g_next, g_group);
+    note_printf("# roster apply roster=%u node=%u nodes=%u result=%s\n", g_next.roster, g_next.node,
+                g_next.count, ok ? "ok" : "nvs_write");
+    if (ok) csi_group::restart();
+  }
+  g_roster_failed = g_next.roster;
+  g_next_ok = false;
 }
 
 static void begin_join() {
@@ -1857,6 +2031,17 @@ static void handle_ctrl() {
       handle_mark(ev);
       continue;
     }
+    if (ev.cmd == CTRL_ROSTER) {
+      RosterBody b;
+      memcpy(&b, ev.body, sizeof(b));
+      csi_group::Config want;
+      want.roster = ev.arg;
+      memcpy(want.macs, b.macs, sizeof(want.macs));
+      if (offer_roster(want, ev.node) == csi_group::Take::BAD) {
+        note_printf("# err cmd=roster reason=bad_members from=%u\n", ev.node);
+      }
+      continue;
+    }
     handle_state(ev);
     if (ev.cmd == CTRL_HELLO) continue;
     if (ev.cmd == CTRL_CH_PREP) {
@@ -1961,6 +2146,15 @@ static void command_who() {
               g_rec.rec, sd_name(node_rec::state()), node_time::source_name(), g_group.reason);
 }
 
+// 他の機の一覧が、この機の使っている一覧と同じか
+static const char *roster_state(uint8_t node) {
+  const PeerState &p = g_peer_state[node - 1];
+  if (p.roster == 0) return "unknown";
+  if (p.roster < g_group.cfg.roster) return "old";
+  if (p.roster > g_group.cfg.roster) return "new";
+  return p.roster_digest == csi_group::roster_digest(g_group.cfg) ? "same" : "differs";
+}
+
 static void command_mstat() {
   if (!g_group.ok) {
     note_printf("# err cmd=MSTAT reason=no_key\n");
@@ -1971,23 +2165,24 @@ static void command_mstat() {
     if ((want & node_bit(n)) == 0) continue;
     const Peer &p = g_peers[n - 1];
     note_printf("# mstat node=%u state=%s heard_ms=%ld frames=%lu missing=%lu restarts=%lu boot=%lu "
-                "rssi_dbm=%d tx_power_dbm=%.2f sd=%s epoch=%lu\n",
+                "rssi_dbm=%d tx_power_dbm=%.2f sd=%s epoch=%lu roster=%u roster_next=%u list=%s\n",
                 n, peer_alive(n, PEER_LOST_MS) ? "ok" : p.hello ? "lost" : "never",
                 p.hello ? static_cast<long>(millis() - p.hello_ms) : -1L, (unsigned long)p.frames,
                 (unsigned long)p.missing, (unsigned long)p.restarts, (unsigned long)p.boot, p.rssi_dbm,
                 p.tx_qdbm / QDBM_PER_DBM,
                 p.hello ? sd_name(static_cast<node_rec::Sd>(g_peer_state[n - 1].sd)) : "unknown",
-                (unsigned long)g_peer_state[n - 1].epoch);
+                (unsigned long)g_peer_state[n - 1].epoch, g_peer_state[n - 1].roster,
+                g_peer_state[n - 1].roster_next, roster_state(n));
   }
   char missing[NODES_TEXT_LEN];
   format_nodes(missing, sizeof(missing), want & ~alive_mask());
   char iso[40] = "-";
   node_time::format_iso(iso, sizeof(iso));
   note_printf("# ack cmd=MSTAT node=%u nodes=%u channel=%u missing=%s rec=%u sid=%08lx epoch=%lu by=%u sd=%s "
-              "file=%s now=%s time_source=%s tx_power_dbm=%.2f\n",
+              "file=%s now=%s time_source=%s tx_power_dbm=%.2f roster=%u roster_next=%u\n",
               g_group.cfg.node, g_group.cfg.count, g_channel, missing, g_rec.rec, (unsigned long)g_rec.sid,
               (unsigned long)g_rec.epoch, g_rec.by, sd_name(node_rec::state()), node_rec::file_name(), iso,
-              node_time::source_name(), tx_power_dbm());
+              node_time::source_name(), tx_power_dbm(), g_group.cfg.roster, g_next_ok ? g_next.roster : 0);
 }
 
 static void command_role(const char *arg) {
@@ -2087,6 +2282,26 @@ static void command_group_set(char *arg) {
   csi_group::restart();
 }
 
+// ROSTER: 新しい一覧を受け取り、電波で配ってから反映する（鍵は変わらないので、行に含まない）
+static void command_roster(char *arg) {
+  csi_group::Config want;
+  const char *reason = !g_group.ok ? "no_key" : csi_group::parse_roster(arg, &want);
+  if (reason == nullptr) {
+    switch (offer_roster(want, 0)) {
+      case csi_group::Take::OLD: reason = "not_newer"; break;
+      case csi_group::Take::BAD: reason = "bad_members"; break;
+      case csi_group::Take::UPDATE:
+      case csi_group::Take::LEAVE: break;
+    }
+  }
+  if (reason != nullptr) {
+    note_printf("# err cmd=ROSTER reason=%s roster=%u\n", reason, best_roster());
+    return;
+  }
+  note_printf("# ack cmd=ROSTER roster=%u nodes=%u leave=%u recording=%u\n", g_next.roster, g_next.count,
+              g_next_leave ? 1u : 0u, g_rec.rec);
+}
+
 static void command_group_clear() {
   const char *reason = csi_group::clear();
   if (reason != nullptr) {
@@ -2126,6 +2341,23 @@ static void command_forge() {
   c.ctr += 1000;
   radio_send(&c, sizeof(c), false, 0);
   note_printf("# ack cmd=FORGE\n");
+}
+
+// 試験用: 一覧を電波に 1 回だけ流す（自分は採らない）。forge なら署名を壊す
+static void command_roster_test(const char *name, char *arg, bool forge) {
+  csi_group::Config cfg;
+  const char *reason = csi_group::parse_roster(arg, &cfg);
+  if (reason != nullptr) {
+    note_printf("# err cmd=%s reason=%s\n", name, reason);
+    return;
+  }
+  send_roster(cfg);
+  if (forge) {  // 版だけを大きく書き換えて、もう 1 回送る（署名が合わなくなる。上の正しい方は古い版を渡して捨てさせる）
+    CtrlPacket c = g_last_sent;
+    c.arg = 0xFFFF;
+    radio_send(&c, sizeof(c), false, 0);
+  }
+  note_printf("# ack cmd=%s roster=%u\n", name, cfg.roster);
 }
 
 static uint32_t g_mute_until_ms = 0;
@@ -2214,6 +2446,8 @@ static void handle_command(char *line) {
     command_tx_power(line + 4);
   } else if (strncmp(line, "GROUPSET ", 9) == 0) {
     command_group_set(line + 9);
+  } else if (strncmp(line, "ROSTER ", 7) == 0) {
+    command_roster(line + 7);
   } else if (strcmp(line, "GROUPCLEAR") == 0) {
     command_group_clear();
   } else if (strcmp(line, "REBOOT") == 0) {
@@ -2231,6 +2465,10 @@ static void handle_command(char *line) {
     command_replay();
   } else if (strcmp(line, "FORGE") == 0) {
     command_forge();
+  } else if (strncmp(line, "RSEND ", 6) == 0) {
+    command_roster_test("RSEND", line + 6, false);
+  } else if (strncmp(line, "RFORGE ", 7) == 0) {
+    command_roster_test("RFORGE", line + 7, true);
   } else if (strncmp(line, "MUTE ", 5) == 0) {
     command_mute(line + 5);
   } else if (strncmp(line, "LATE ", 5) == 0) {
@@ -2476,7 +2714,7 @@ static void send_hello_if_due() {
   s_hello_ms = now;
   s_sd = sd;
   if (g_burst > 0) g_burst--;
-  send_ctrl(CTRL_HELLO, g_channel, 0);
+  send_hello();
 }
 
 static void service_radio() {
@@ -2493,6 +2731,7 @@ void loop() {
   poll_join();
   poll_clock();
   poll_session();
+  poll_roster();
   node_rec::poll();
   poll_receipt();
   poll_marks();

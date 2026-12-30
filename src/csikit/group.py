@@ -13,7 +13,10 @@
 - 鍵は画面・例外の文・repr に出さない
 - 起動回数の初期値は登録のときの UNIX 秒。書き込み直しで NVS が消えても、前より大きい値から始まる。
   PC の時計が戻っていて前の値以下になるなら、登録せずに止める
-- 段階 1 では、足す・外すときも全機を USB でつないで登録し直す（一覧の電波での配布は段階 3）
+- 書き込み直すと基板の登録は消える。元のグループは、書き込む前に読んだ番号（``gid``）か、
+  控えの中の MAC から探す。つないでいない機は一覧に残す（外すのは ``without`` だけ）
+- 足す・外す・交換するときは、版を 1 つ上げた一覧を 1 台に渡せば、電波で全機に配られる
+  （``ROSTER``。鍵は変わらないので含まない）
 
 失敗時の挙動: 時計が戻っている・台数が範囲外・控えが読めないときは GroupError、基板が断った・
 答えないときは pairing.PairError（どちらも理由つき）。
@@ -28,7 +31,8 @@ import re
 import secrets
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 
 from csikit import pairing, ports
@@ -118,30 +122,166 @@ def load(gid: str, base: Path | None = None) -> Group | None:
     return group
 
 
+def saved(base: Path | None = None) -> list[Group]:
+    """控えのあるグループ（新しく登録した順。壊れた控えは除く）."""
+    found = []
+    for path in ((base if base is not None else config_dir()) / "groups").glob("*.json"):
+        try:
+            g = load(path.stem, base)
+        except GroupError:
+            continue
+        if g is not None:
+            found.append(g)
+    return sorted(found, key=lambda g: g.boot_init, reverse=True)
+
+
+def candidates(macs: Sequence[str], base: Path | None = None) -> list[Group]:
+    """控えのうち、``macs`` のどれかが入っているグループ（新しく登録した順）."""
+    return [g for g in saved(base) if set(macs) & set(g.members.values())]
+
+
+def describe(group: Group) -> str:
+    """グループを選んでもらうための 1 行（鍵・MAC は出さない）."""
+    when = datetime.fromtimestamp(group.boot_init).strftime("%Y-%m-%d %H:%M")
+    return f"{group.gid}（{len(group.members)} 台・最後の登録 {when}）"
+
+
+def pick_gid(macs: Sequence[str], gids: set[str], base: Path | None = None) -> str | None:
+    """どのグループに登録するかを決める.
+
+    Args:
+        macs: 登録する基板。
+        gids: 基板に残っている（か、書き込む前に残っていた）グループ番号。
+        base: 控えの置き場（テスト用）。
+
+    Returns:
+        グループ番号。手がかりが無ければ None（新しく作る）。
+
+    Raises:
+        GroupError: 別々のグループが混ざっている・控えの候補が 2 つ以上ある。
+    """
+    if len(gids) > 1:
+        raise GroupError(f"別々のグループの基板が混ざっています（{', '.join(sorted(gids))}）。"
+                         "まとめ直すなら --new-key を付ける")
+    if gids:
+        return next(iter(gids))
+    found = candidates(macs, base)
+    if len(found) > 1:
+        raise GroupError("基板に登録が残っておらず、控えに候補が "
+                         f"{len(found)} つあります: {'、'.join(describe(g) for g in found)}。"
+                         "--gid <番号> で選ぶか、新しく作るなら --new-key を付ける")
+    return found[0].gid if found else None
+
+
+def need(gid: str, base: Path | None = None) -> Group:
+    """控えを読む.
+
+    Raises:
+        GroupError: 控えが無い・壊れている。
+    """
+    found = load(gid, base)
+    if found is None:
+        raise GroupError(f"グループ {gid} の控えがこの PC にありません。"
+                         "全機をつないで --new-key で作り直してください")
+    return found
+
+
 def assign(macs: Sequence[str], previous: dict[int, str]) -> dict[int, str]:
     """機番号を割り当てる（前にいた MAC は同じ番号、新しい MAC は空いた小さい番号）.
+
+    前の一覧の機は、今つないでいなくても残す。
 
     Raises:
         GroupError: 台数が範囲外・MAC の形が違う・重なる。
     """
-    if not MIN_NODES <= len(macs) <= MAX_NODES:
-        raise GroupError(f"グループは {MIN_NODES}〜{MAX_NODES} 台です"
-                         f"（見つかったのは {len(macs)} 台）")
     if len(set(macs)) != len(macs) or not all(_MAC.match(m) for m in macs):
         raise GroupError("MAC の形が違うか、同じ基板が 2 回出てきました")
-    known = {mac: n for n, mac in previous.items() if mac in macs}
-    free = iter(n for n in range(1, MAX_NODES + 1) if n not in known.values())
-    out = {}
-    for mac in macs:
-        out[known[mac] if mac in known else next(free)] = mac
+    out = dict(previous)
+    new = [mac for mac in macs if mac not in previous.values()]
+    if not MIN_NODES <= len(out) + len(new) <= MAX_NODES:
+        raise GroupError(f"グループは {MIN_NODES}〜{MAX_NODES} 台です"
+                         f"（今は {len(out) + len(new)} 台）")
+    free = iter(n for n in range(1, MAX_NODES + 1) if n not in previous)
+    for mac in new:
+        out[next(free)] = mac
     return dict(sorted(out.items()))
 
 
+def next_boot_init(boards: Sequence[ports.Board], previous: Group | None,
+                   now: Callable[[], float] = time.time) -> int:
+    """登録するときに置く起動回数の初期値（今の UNIX 秒）.
+
+    Raises:
+        GroupError: 時計が戻っている（前の起動回数と重なる）。
+    """
+    boot_init = int(now())
+    floor = max([b.boot for b in boards] + ([previous.boot_init] if previous else []))
+    if boot_init <= floor:
+        raise GroupError(f"PC の時計（{boot_init}）が、基板の起動回数（{floor}）より前です。"
+                         "PC の日時を直してから、もう一度実行してください")
+    return boot_init
+
+
+def next_roster(previous: Group, seen: int = 0) -> int:
+    """次の一覧の版（控えと、基板が使っている版 ``seen`` のどちらよりも新しくする）.
+
+    Raises:
+        GroupError: 基板の方が新しい（別の PC で変えた。古い控えで配ると、足した機が外れる）。
+    """
+    if seen > previous.roster:
+        raise GroupError(f"この PC の控え（版 {previous.roster}）が、基板の一覧（版 {seen}）より"
+                         "古いです。最後に登録した PC で実行してください")
+    return previous.roster + 1
+
+
+def with_member(previous: Group, board: ports.Board, node: int | None = None, seen: int = 0,
+                now: Callable[[], float] = time.time) -> Group:
+    """1 台を足した（``node`` があれば、その番号の機と交換した）グループ.
+
+    Raises:
+        GroupError: 満員・番号が無い・もう別の番号で入っている・時計が戻っている。
+    """
+    members = dict(previous.members)
+    if node is not None:
+        if node not in members:
+            raise GroupError(f"N{node} はグループ {previous.gid} にいません")
+        others = {mac: n for n, mac in members.items() if n != node}
+        if board.mac in others:
+            raise GroupError(f"つないだ基板は、もう N{others[board.mac]} として入っています。"
+                             f"先に uv run csikit mesh remove N{others[board.mac]}")
+        members[node] = board.mac
+    return replace(previous, members=assign([board.mac], members),
+                   roster=next_roster(previous, seen),
+                   boot_init=next_boot_init([board], previous, now))
+
+
+def without(previous: Group, node: int, seen: int = 0) -> Group:
+    """1 台を外したグループ.
+
+    Raises:
+        GroupError: 番号が無い・2 台未満になる。
+    """
+    if node not in previous.members:
+        raise GroupError(f"N{node} はグループ {previous.gid} にいません")
+    members = {n: mac for n, mac in previous.members.items() if n != node}
+    if len(members) < MIN_NODES:
+        raise GroupError(f"外すと {MIN_NODES} 台より少なくなります。"
+                         "全機の登録を消すなら uv run csikit unpair")
+    return replace(previous, members=members, roster=next_roster(previous, seen))
+
+
 def plan(boards: Sequence[ports.Board], new_key: bool = False, base: Path | None = None,
-         now: Callable[[], float] = time.time) -> Group:
+         now: Callable[[], float] = time.time, gid: str | None = None) -> Group:
     """つながっている csi-node から、登録する内容を決める（まだ何も書かない）.
 
-    全機が同じグループにいて控えがあれば、番号と鍵を引き継ぐ。無ければ新しく作る。
+    前のグループが分かり控えがあれば、番号と鍵と、つないでいない機を引き継ぐ。無ければ新しく作る。
+
+    Args:
+        boards: 登録する基板。
+        new_key: 前のグループを使わず、新しく作る。
+        base: 控えの置き場（テスト用）。
+        now: 今の UNIX 秒（テスト用）。
+        gid: 使うグループ番号（書き込む前に読んだもの。無ければ、基板と控えから決める）。
 
     Raises:
         GroupError: csi-node でない機がある・別々のグループが混ざっている・控えが無い・
@@ -150,30 +290,28 @@ def plan(boards: Sequence[ports.Board], new_key: bool = False, base: Path | None
     if any(b.role != "node" for b in boards):
         raise GroupError("csi-node 以外のファームの基板があります"
                          "（csikit flash --group で書き込む）")
+    macs = [b.mac for b in boards]
     gids = {b.gid for b in boards if b.paired and b.gid != UNGROUPED_GID}
     previous: Group | None = None
-    if not new_key and gids:
-        if len(gids) > 1:
-            raise GroupError(f"別々のグループの基板が混ざっています（{', '.join(sorted(gids))}）。"
-                             "まとめ直すなら --new-key を付ける")
-        gid = next(iter(gids))
-        previous = load(gid, base)
-        if previous is None:
-            raise GroupError(f"グループ {gid} の控えがこの PC にありません。"
-                             "全機をつないで --new-key で作り直してください")
-    boot_init = int(now())
-    floor = max([b.boot for b in boards] + ([previous.boot_init] if previous else []))
-    if boot_init <= floor:
-        raise GroupError(f"PC の時計（{boot_init}）が、基板の起動回数（{floor}）より前です。"
-                         "PC の日時を直してから、もう一度実行してください")
+    if not new_key:
+        chosen = gid if gid is not None else pick_gid(macs, gids, base)
+        previous = need(chosen, base) if chosen is not None else None
+    boot_init = next_boot_init(boards, previous, now)
     members = assign([b.mac for b in boards], previous.members if previous else {})
     if previous is not None:
+        seen = max((b.roster for b in boards if b.gid == previous.gid), default=0)
         return Group(gid=previous.gid, key=previous.key, members=members,
-                     roster=previous.roster + 1, boot_init=boot_init)
-    gid = UNGROUPED_GID
-    while gid == UNGROUPED_GID or store_path(gid, base).exists():
-        gid = secrets.token_hex(GID_BYTES)
-    return Group(gid=gid, key=pairing.new_key(), members=members, boot_init=boot_init)
+                     roster=next_roster(previous, seen), boot_init=boot_init)
+    fresh = UNGROUPED_GID
+    while fresh == UNGROUPED_GID or store_path(fresh, base).exists():
+        fresh = secrets.token_hex(GID_BYTES)
+    return Group(gid=fresh, key=pairing.new_key(), members=members, boot_init=boot_init)
+
+
+def roster_command(group: Group) -> str:
+    """新しい一覧を渡す ``ROSTER`` の行（改行なし。鍵は含まない）."""
+    members = ",".join(f"{n}={mac}" for n, mac in sorted(group.members.items()))
+    return f"ROSTER {group.roster} {members}"
 
 
 def groupset_command(group: Group, node: int) -> str:
@@ -217,7 +355,7 @@ def register(boards: Sequence[ports.Board], group: Group, base: Path | None = No
              identify: Callable[[str], ports.Board | None] = ports.identify,
              clock: Callable[[], float] = time.monotonic,
              sleep: Callable[[float], None] = time.sleep) -> list[ports.Board]:
-    """控えを書いてから、全機に登録し、確かめる.
+    """控えを書いてから、つないだ機に登録し、確かめる（つないでいない機には電波で伝わる）.
 
     Returns:
         確かめた後の基板（機番号の順）。
@@ -227,7 +365,8 @@ def register(boards: Sequence[ports.Board], group: Group, base: Path | None = No
     """
     save(group, base)
     by_mac = {b.mac: b for b in boards}
-    for node, mac in group.members.items():
+    here = {node: mac for node, mac in group.members.items() if mac in by_mac}
+    for node, mac in here.items():
         pairing.send_secret(by_mac[mac], groupset_command(group, node), opener, clock, sleep)
     return [wait_registered(by_mac[mac], group, node, identify, clock, sleep)
-            for node, mac in group.members.items()]
+            for node, mac in here.items()]

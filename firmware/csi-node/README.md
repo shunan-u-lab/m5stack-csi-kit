@@ -2,7 +2,7 @@
 
 **開発中（`v0.2.0`）。** 全機が 100 Hz で電波を出しながら、グループの他の機の電波を受けて CSI を出します。
 どの 1 台で操作しても、全機の SD の記録が同時に始まり・止まり・印が付きます。
-設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 3-3（全機共通の時計・一巡の番号 `round`・送る順番）までです。
+設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 3-4（共通の時計・送る順番に加え、機番号の一覧の電波での配布）までです。
 1 対 1 で使うなら、今までどおり [csi-tx](../csi-tx/README.md)・[csi-rx](../csi-rx/README.md) を使ってください。両者は混ぜて使えません。
 
 ## 使い方
@@ -11,6 +11,9 @@
 uv run python scripts/make_dist.py --build        # .bin を作る
 uv run csikit flash --group                       # つないだ全機に書き込み、グループに登録する
 uv run csikit mesh status                         # 全機が電波で見えるか
+uv run csikit mesh add                            # つないだ 1 台をグループに足す
+uv run csikit mesh replace N2                     # つないだ 1 台を、N2 と交換する
+uv run csikit mesh remove N3                      # N3 をグループから外す
 uv run csikit channel 6                           # 全機のチャンネルを変える（全機が了解したときだけ）
 uv run csikit mesh role tx --port /dev/ttyACM1    # その 1 台は送るだけにする（rx = 受けるだけ、both = 両方）
 uv run csikit mesh start                          # 全機の SD の記録を始める（PC の日時も教える）
@@ -28,7 +31,18 @@ uv run csikit unpair                              # 登録（鍵）を消す（�
 - 鍵の控えは `~/.config/csikit/groups/` に置かれます。人に渡さず、リポジトリにも入れないでください
 - 仲間が 1 台も見えない機は、5 秒後からチャンネルを変えながら探します（ch11・前に揃った所・1〜13 を順に。最大 2 分ほど）。
   探す間も電波を出すので、使わない機は電源を切ってください
-- 今は、1 台足す・外すときも全機を USB でつなぎ、`csikit flash --group --pair-only` で登録し直します
+
+### 書き込み直す・足す・交換する・外す
+
+- **書き込み直す:** `csikit flash --group` は、書き込む前にグループを調べ、同じ番号・鍵・機番号に戻します。
+  1 台だけつないでもかまいません。つないでいない機は一覧に残ります。新しいグループにするときだけ `--new-key` を付けます
+- **足す・交換する:** その 1 台だけを USB でつなぎます。ほかの機には電波で伝わり、1 回ずつ再起動して新しい一覧になります。
+  グループの控えが PC に 2 つ以上あり、ほかの機をつないでいないときは、`--gid <番号>` で選びます
+- **外す:** グループのどれか 1 台をつなぎます。外された機は、登録と鍵を自分で消して電波を止めます
+- **電源を切っていた機**も、電源を入れて電波が届けば自動で追いつきます。`mesh status` に各機の遅れが出ます
+- **記録中**に変えると、記録を止めた後に反映します
+- **失くした機には鍵が残ります。** 残りの全機をつなぎ、`csikit flash --group --pair-only --new-key` で鍵を作り直してください
+- 一覧を変えるのは、最後に登録した PC で行ってください。控えが基板より古いと、書き込む前に止まります
 
 ## 記録
 
@@ -107,11 +121,12 @@ cap.time_sec   # 記録の始まりからの時刻。どの経路でも同じ時
 | `SLOT ON\|OFF` | 一巡の決まった時刻に送るか（再起動で ON）。OFF は送り始めを乱数でずらし（応答の `shift_ms`）、自分の 10 ms ごとに送る。比べるための命令で、全機に 1 台ずつ送る。記録中は変えられない（`reason=recording`） |
 | `TXP <2-20>` | この機の送信出力の上限 [dBm]（再起動で既定の 19.5 dBm に戻る。`TXP 20` では、機によって 17.75〜19.5 dBm になり、既定に戻るとは限らない） |
 | `GROUPSET …`・`GROUPCLEAR` | グループの登録・削除（再起動する。`GROUPSET` は `csikit` が送る） |
+| `ROSTER <版> <機番号=MAC,…>` | 新しい一覧を渡す。電波で全機に配り、記録していなければ反映して再起動する（版が今より新しいときだけ。鍵は含まない） |
 | `REBOOT`・`WDTTEST` | 再起動・ウォッチドッグの試験 |
 
 試験用のビルド（`pio run -e m5stack-basic-test`。配らない）には、`RATE <10-1000>`（送る回数）、`REPLAY`（直前の制御を流し直す）、
 `FORGE`（署名の違う命令を送る）、`MUTE <秒>`（圏外のまね）、`LATE <ms>`（送る処理の遅れのまね）、`REPLAYSTOP <秒>`（録音した停止を流す）、`SDFAULT <回数>`（SD の失敗のまね）、
-`SLOT SAME`（全機が同じ時刻に送る。わざとぶつける）が入ります。
+`SLOT SAME`（全機が同じ時刻に送る。わざとぶつける）、`RSEND`・`RFORGE`（古い一覧・署名の合わない一覧を流す。引数は `ROSTER` と同じ）が入ります。
 
 ## 出力
 
@@ -129,7 +144,7 @@ CSI の行は [csi-rx](../csi-rx/README.md) の `format=3` に、`<seq>` の次�
 | `# clock` | 受信時刻 `rx_us` と日時 `unix_ms` の対応（日時を知っているとき） |
 | `# sdstat`・`# sdrows` | SD に書いた量・行・失った行（記録中） |
 
-出来事があったときの行: `# mesh clock`（時計を始めた・合わせた・引き継いだ）・`# mesh session`（どの記録の一部か）・`# ticket`（開始・停止・再開）・`# mark`・`# cancel`・`# receipt`（どの機に届いたか）・`# step`（省く段を下げた）。
+出来事があったときの行: `# mesh clock`（時計を始めた・合わせた・引き継いだ）・`# mesh session`（どの記録の一部か）・`# ticket`（開始・停止・再開）・`# mark`・`# cancel`・`# receipt`（どの機に届いたか）・`# step`（省く段を下げた）・`# roster`（新しい一覧を受けた・反映した・外れた）。
 
 `matched` = `written` + `skipped` + `dropped`（書き出し待ちの分だけずれる）。
 
@@ -139,15 +154,13 @@ CSI の行は [csi-rx](../csi-rx/README.md) の `format=3` に、`<seq>` の次�
 - 「起動回数＋通し番号」が、送り元ごとに覚えている値以下の制御は捨てる。起動回数は NVS に残す
 - 起動回数を NVS に書けない機・未登録の機は、電波を出さず、無線の命令も受け付けない
 - 記録の状態（番号 `epoch`・`sid`・記録中か）も NVS に残し、大きい番号だけを採る。録音した「停止」は番号が古いので、再起動の直後でも効かない
+- 機番号の一覧は、署名が合い、版が今より新しいときだけ採る。足されたばかりの機は相手の一覧に無いので、一覧だけは登録の無い MAC からも受ける
+- **残っている弱点:** 鍵は全機で同じなので、鍵を持つ機ならどれでも一覧を変えられる。失くした機があれば `--new-key` で作り直す
 - **残っている弱点:** 通し番号は NVS に残さない。受ける側が再起動してから、送り元の次の合図を聞くまで（通常 1 秒以内）は、
   送り元の今の起動の中で録音した命令が 1 回通りうる（チャンネルの変更と、日時。日時は、教えられた機の次の合図で直る）
 
-## まだ無いもの
-
-一覧の電波での配布（段階 3-4）。
-
 ## 動作確認の状況
 
-M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29〜30・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)・[段階 3-1](../../docs/test-log/2026-12-29-stage3-ledger-merge.md)・[段階 3-2](../../docs/test-log/2026-12-29-stage3-2-clock-round.md)・[段階 3-3](../../docs/test-log/2026-12-30-stage3-3-slot-compare.md)）。
+M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29〜30・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)・[段階 3-1](../../docs/test-log/2026-12-29-stage3-ledger-merge.md)・[段階 3-2](../../docs/test-log/2026-12-29-stage3-2-clock-round.md)・[段階 3-3](../../docs/test-log/2026-12-30-stage3-3-slot-compare.md)・[段階 3-4](../../docs/test-log/2026-12-30-stage3-4-roster.md)）。
 **未確認:** `STARTING`・`SAVING` の見え方、電源を切る・カードを抜く・部屋の外へ持ち出す、NTP、
 4 台以上、1 時間以上の連続、USB につながない機、Windows・Mac。

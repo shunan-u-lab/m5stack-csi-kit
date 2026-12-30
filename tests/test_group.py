@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import stat
 from dataclasses import replace
@@ -73,8 +74,9 @@ def test_adding_a_board_keeps_numbers_and_key(tmp_path: Path) -> None:
 
 
 def test_removed_number_is_reused_only_by_a_new_board(tmp_path: Path) -> None:
-    """外した機の番号は、新しい基板に割り当てる（残った機の番号は変えない）."""
-    assert group.assign([M3, M2], {1: M1, 2: M2}) == {1: M3, 2: M2}
+    """つないでいない機は残し、空いた番号だけを新しい基板に割り当てる."""
+    assert group.assign([M3, M2], {1: M1, 2: M2}) == {1: M1, 2: M2, 3: M3}
+    assert group.assign([M3], {2: M2, 4: M1}) == {1: M3, 2: M2, 4: M1}
 
 
 def test_new_key_makes_a_new_group(tmp_path: Path) -> None:
@@ -186,6 +188,193 @@ def test_doctor_checks_the_group(tmp_path: Path) -> None:
     checks = doctor.check_group([good[0], replace(good[1], fw="1001-0000000")])
     assert level_of(checks)["版"] is doctor.Level.INFO
     assert doctor.check_group(boards_of({"p9": FakeDevice("tx", M3)})) == []
+
+
+def wipe(d: FakeDevice) -> None:
+    """書き込み直したのと同じに、登録を消す."""
+    d.gid, d.node, d.members, d.key, d.boot, d.roster = "0000", 0, {}, None, 0, 0
+
+
+def test_plan_finds_the_old_group_after_a_wipe(tmp_path: Path) -> None:
+    """登録が消えた基板は、控えの MAC から元のグループに戻る。候補が 2 つなら選んでもらう."""
+    devices = nodes(M1, M2, M3)
+    first, _ = register(devices, tmp_path)
+    for d in devices.values():
+        wipe(d)
+    second = group.plan(boards_of(devices)[:2], base=tmp_path, now=lambda: NOW + 100)
+    assert (second.gid, second.key, second.members) == (first.gid, first.key, first.members)
+    other = group.plan(boards_of(devices), new_key=True, base=tmp_path, now=lambda: NOW + 200)
+    group.save(other, tmp_path)
+    with pytest.raises(group.GroupError, match="--gid") as e:
+        group.plan(boards_of(devices), base=tmp_path, now=lambda: NOW + 300)
+    assert first.key not in str(e.value) and M1 not in str(e.value)
+    chosen = group.plan(boards_of(devices), base=tmp_path, now=lambda: NOW + 300, gid=first.gid)
+    assert chosen.gid == first.gid
+
+
+def test_changing_members(tmp_path: Path) -> None:
+    """足す・交換・外すで、版が 1 つ上がり、ほかの機番号は変わらない。無理な変更は断る."""
+    first, done = register(nodes(M1, M2, M3), tmp_path)
+    fresh = boards_of({"p": FakeDevice("node", "020000000004")})[0]
+    added = group.with_member(first, fresh, now=lambda: NOW + 9)
+    assert added.members == {**first.members, 4: fresh.mac} and added.roster == first.roster + 1
+    swapped = group.with_member(first, fresh, 2, now=lambda: NOW + 9)
+    assert swapped.members == {1: M1, 2: fresh.mac, 3: M3}
+    assert group.without(first, 3).members == {1: M1, 2: M2}
+    assert group.roster_command(added).startswith("ROSTER 2 1=") and first.key not in (
+        group.roster_command(added))
+    with pytest.raises(group.GroupError, match="もう N3"):
+        group.with_member(first, done[2], 2, now=lambda: NOW + 9)
+    with pytest.raises(group.GroupError, match="いません"):
+        group.without(first, 9)
+    with pytest.raises(group.GroupError, match="2 台より少なく"):
+        group.without(group.without(first, 3), 2)
+    with pytest.raises(group.GroupError, match="古い"):
+        group.without(first, 3, seen=first.roster + 1)
+
+
+@pytest.fixture
+def lab(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, FakeDevice]:
+    """登録済みの 3 台（p0〜p2）。電波は互いに届く。辞書から外すと USB から抜ける."""
+    devices = nodes(M1, M2, M3)
+    monkeypatch.setenv(group.CONFIG_ENV, str(tmp_path))
+    register(devices, tmp_path)
+    air = list(devices.values())
+    for d in air:
+        d.air = air
+    clock = FakeClock()
+
+    def opener(port: str, baud: int) -> ports.SerialPort:
+        return make_opener(dict(devices))(port, baud)
+
+    def identify(port: str) -> ports.Board | None:
+        return ports_identify(port, opener=opener, sleep=clock.sleep, clock=clock)
+
+    def flash_node(port: str, image: Path, esptool: str) -> None:
+        wipe(devices[port])
+        devices[port].role = "node"
+
+    ports_identify, real_send, real_register = ports.identify, control.send, group.register
+    monkeypatch.setattr(ports, "list_ports", lambda: [
+        ports.PortInfo(p, "", 0x1A86, 0x55D4) for p in devices])
+    monkeypatch.setattr(ports, "find_boards", lambda infos: (
+        boards_of({p: d for p, d in devices.items() if d.answers_who}),
+        {p: "" for p, d in devices.items() if not d.answers_who}))
+    monkeypatch.setattr(ports, "identify", identify)
+    monkeypatch.setattr(control, "send", lambda board, command, *a, **k: real_send(
+        board, command, opener, clock, clock.sleep, on_line=k.get("on_line")))
+    ticks = itertools.count(NOW + 100, 100)  # 登録のたびに進む UNIX 秒
+    real_plan, real_with = group.plan, group.with_member
+    monkeypatch.setattr(group, "plan", lambda boards, **k: real_plan(
+        boards, now=lambda: next(ticks), **k))
+    monkeypatch.setattr(group, "with_member", lambda *a: real_with(*a, now=lambda: next(ticks)))
+    monkeypatch.setattr(group, "register", lambda boards, g: real_register(
+        boards, g, None, opener, identify, clock, clock.sleep))
+    real_wait, real_role, real_clear = mesh.wait_roster, pairing.wait_role, pairing.wait_cleared
+    monkeypatch.setattr(mesh, "wait_roster", lambda b, r: real_wait(
+        b, r, clock=clock, sleep=clock.sleep))
+    monkeypatch.setattr(pairing, "wait_role", lambda p, r: real_role(
+        p, r, identify, clock, clock.sleep))
+    monkeypatch.setattr(pairing, "wait_cleared", lambda b: real_clear(
+        b, identify, clock, clock.sleep))
+    monkeypatch.setattr(cli.flash, "find_esptool", lambda: "esptool")
+    monkeypatch.setattr(cli.flash, "check_image", lambda path: path)
+    monkeypatch.setattr(cli.flash, "write_image", flash_node)
+    return devices
+
+
+def test_cli_reflash_keeps_the_group(lab: dict[str, FakeDevice],
+                                     capsys: pytest.CaptureFixture[str]) -> None:
+    """全機でも一部でも、書き込み直すと元の番号・鍵・機番号に戻る。--new-key なら新しくなる."""
+    gid, key = lab["p0"].gid, lab["p0"].key
+    assert cli.main(["flash", "--group", "--yes"]) == 0
+    assert "引き継ぎます" in capsys.readouterr().out
+    assert [(d.gid, d.key, d.node) for d in lab.values()] == [
+        (gid, key, 1), (gid, key, 2), (gid, key, 3)]
+    n3 = lab.pop("p2")
+    assert cli.main(["flash", "--group", "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "N3 は、一覧に残します" in out and "全 3 台が新しい一覧" in out
+    assert (n3.gid, n3.node, n3.roster) == (gid, 3, lab["p0"].roster)
+    assert cli.main(["flash", "--group", "--yes", "--ports", "p1"]) == 0
+    assert lab["p1"].node == 2
+    assert cli.main(["flash", "--group", "--yes", "--new-key"]) == 0
+    assert lab["p0"].gid != gid and n3.gid == gid
+
+
+def test_cli_reflash_stops_before_writing(lab: dict[str, FakeDevice],
+                                          capsys: pytest.CaptureFixture[str]) -> None:
+    """控えが無い・決められないときは、書き込む前に止める（登録が消えない）."""
+    gid = lab["p0"].gid
+    group.store_path(gid).unlink()
+    assert cli.main(["flash", "--group", "--yes"]) == 1
+    assert "控えがこの PC にありません" in capsys.readouterr().err
+    assert all(d.gid == gid for d in lab.values())
+
+
+def test_cli_remove_and_add(lab: dict[str, FakeDevice],
+                            capsys: pytest.CaptureFixture[str]) -> None:
+    """外す機だけをつないで外し、同じ機だけをつないで足す。ほかの機には電波で伝わる."""
+    n1, n2 = lab.pop("p0"), lab.pop("p1")
+    n3 = lab["p2"]
+    gid, key = n3.gid, n3.key
+    assert cli.main(["mesh", "remove", "N3", "--yes"]) == 0
+    assert not n3.paired and n3.key is None
+    assert n1.members == n2.members == {1: M1, 2: M2}
+    capsys.readouterr()
+    assert cli.main(["mesh", "add"]) == 0
+    assert "N3（p2）を登録しました（全 3 台）" in capsys.readouterr().out
+    assert (n3.gid, n3.key, n3.node) == (gid, key, 3)
+    assert n1.members == n3.members and n1.roster == n3.roster
+    assert cli.main(["mesh", "add", "--port", "p2"]) == 1
+    assert "もうグループ" in capsys.readouterr().err
+
+
+def test_cli_add_needs_to_know_the_group(lab: dict[str, FakeDevice],
+                                         capsys: pytest.CaptureFixture[str]) -> None:
+    """新しい機だけをつなぎ、控えが 2 つあれば --gid を求める。まっさらな基板には書き込む."""
+    joined = [lab.pop(p) for p in ("p0", "p1", "p2")]
+    group.save(replace(group.need(joined[0].gid), gid="beef"))
+    lab["new"] = FakeDevice("node", "020000000004", answers_who=False, air=joined)
+    new = lab["new"]
+    assert cli.main(["mesh", "add"]) == 1
+    assert "--gid" in capsys.readouterr().err
+    new.role, new.answers_who = "rx", True
+    assert cli.main(["mesh", "add", "--gid", joined[0].gid, "--yes"]) == 0
+    assert new.role == "node" and new.node == 4
+    assert all(d.members == new.members for d in joined)
+
+
+def test_cli_replace(lab: dict[str, FakeDevice], capsys: pytest.CaptureFixture[str]) -> None:
+    """交換すると同じ番号を引き継ぎ、前の機は登録と鍵を失う."""
+    old = lab.pop("p1")
+    lab["new"] = FakeDevice("node", "020000000004", air=old.air)
+    assert cli.main(["mesh", "replace", "N2"]) == 0
+    assert "前の N2" in capsys.readouterr().out
+    assert lab["new"].node == 2 and not old.paired
+    assert lab["p0"].members == {1: M1, 2: "020000000004", 3: M3}
+    assert cli.main(["mesh", "replace", "N9", "--port", "new"]) == 1
+
+
+def test_cli_remove_when_away(lab: dict[str, FakeDevice],
+                              capsys: pytest.CaptureFixture[str]) -> None:
+    """電波の届かない機を外すと、鍵が残っていることを知らせる。伝わっていない機も示す."""
+    n2, n3 = lab.pop("p1"), lab.pop("p2")
+    n2.off = n3.off = True
+    lab["p0"].missing_nodes = "2,3"
+    assert cli.main(["mesh", "remove", "3", "--yes"]) == 0
+    err = capsys.readouterr().err
+    assert "鍵が残っています" in err and "N2 にはまだ伝わっていません" in err
+    assert n3.paired and lab["p0"].members == {1: M1, 2: M2}
+
+
+def test_cli_remove_can_be_repeated(lab: dict[str, FakeDevice]) -> None:
+    """控えだけ進んで止まっても、もう一度実行すれば配り直す."""
+    group.save(group.without(group.need(lab["p0"].gid), 3))
+    assert cli.main(["mesh", "remove", "N3", "--yes"]) == 0
+    assert lab["p0"].members == lab["p1"].members == {1: M1, 2: M2}
+    assert not lab["p2"].paired
+    assert cli.main(["mesh", "remove", "N3", "--yes"]) == 1
 
 
 @pytest.fixture

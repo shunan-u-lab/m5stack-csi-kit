@@ -10,6 +10,9 @@
     uv run csikit unpair                     # 組（相手の MAC と鍵）を消す（人に渡す前に）
     uv run csikit flash --group              # 送受を兼ねるファームを全機に書き、グループに登録する
     uv run csikit mesh status                # グループの全機が電波で見えるか
+    uv run csikit mesh add                   # つないだ 1 台をグループに足す（ほかへは電波で伝わる）
+    uv run csikit mesh replace N2            # つないだ 1 台を、N2 と交換する
+    uv run csikit mesh remove N3             # N3 をグループから外す
     uv run csikit mesh start / stop          # 全機の SD の記録を始める / 止める
     uv run csikit mesh mark door             # 全機の記録に印（door）を付ける
     uv run csikit mesh check <記録.csv> …    # 取り込んだ記録の、無い行の理由を数える
@@ -136,15 +139,81 @@ def group_ports(args: argparse.Namespace) -> list[str]:
     found: list[str] = args.ports or [p.device for p in ports.list_ports() if p.chip is not None]
     if len(set(found)) != len(found):
         raise CliError("--ports に同じポートが 2 回あります")
-    if not group.MIN_NODES <= len(found) <= group.MAX_NODES:
+    if not 1 <= len(found) <= group.MAX_NODES:
         raise CliError(f"グループは {group.MIN_NODES}〜{group.MAX_NODES} 台です"
                        f"（今は {len(found)} 台: {', '.join(found) or 'なし'}）")
     return found
 
 
+def is_grouped(board: ports.Board) -> bool:
+    """グループに登録済みの csi-node か."""
+    return board.role == "node" and bool(board.paired)
+
+
+def ask_boards(targets: Sequence[str]) -> list[ports.Board]:
+    """書き込む前に、答える基板だけを見分ける（まっさらな基板は答えない）."""
+    found = []
+    for port in targets:
+        try:
+            board = ports.identify(port)
+        except OSError:
+            continue  # 開けない理由は、書き込みのときに改めて示す
+        if board is not None:
+            found.append(board)
+    return found
+
+
+def previous_gid(args: argparse.Namespace, before: Sequence[ports.Board],
+                 count: int) -> str | None:
+    """書き込む前に、引き継ぐグループを決めて、控えがあることを確かめる（書き込むと登録は消える）.
+
+    Raises:
+        CliError: 1 台だけで、前のグループも分からない。
+        group.GroupError: 決められない・控えが無い・控えが古い。
+    """
+    if args.new_key:
+        gid = None
+    else:
+        gid = args.gid or group.pick_gid([b.mac for b in before],
+                                         {b.gid for b in before if is_grouped(b)})
+    if gid is None:
+        if count < group.MIN_NODES:
+            raise CliError(f"新しいグループは {group.MIN_NODES} 台以上で作ります"
+                           f"（今は {count} 台）。"
+                           "前のグループに戻すなら --gid <番号>、足すなら uv run csikit mesh add")
+        return None
+    saved = group.need(gid)
+    group.next_roster(saved, max((b.roster for b in before if b.gid == gid), default=0))
+    return gid
+
+
+def names(nodes: Sequence[int]) -> str:
+    """機番号の並びの表示（N1・N2）."""
+    return "・".join(f"N{n}" for n in nodes)
+
+
+def tell_roster(board: ports.Board, roster: int) -> None:
+    """新しい一覧が、電波で全機に伝わるのを待って知らせる."""
+    print("新しい一覧を電波で配っています（受け取った機は 1 回再起動します）", flush=True)
+    st = mesh.wait_roster(board, roster)
+    if st is None:
+        print("様子を読めませんでした。uv run csikit mesh status で確かめてください",
+              file=sys.stderr)
+    elif st.recording:
+        print("記録中なので、記録を止めた後に反映されます", file=sys.stderr)
+    elif late := st.behind(roster):
+        print(f"注意: {names(late)} にはまだ伝わっていません。電源が入って電波が届けば、"
+              "自動で追いつきます（csikit mesh status で確かめる）", file=sys.stderr)
+    else:
+        print(f"全 {st.nodes} 台が新しい一覧（版 {st.roster}）になりました")
+
+
 def cmd_flash_group(args: argparse.Namespace) -> int:
     """全機に csi-node を書き込み、グループに登録する."""
     targets = group_ports(args)
+    gid = previous_gid(args, ask_boards(targets), len(targets))
+    if gid is not None:
+        print(f"グループ {gid} の番号・鍵・機番号を引き継ぎます（新しく作るなら --new-key）")
     if not args.pair_only:
         esptool = flash.find_esptool()
         image = flash.check_image(args.node_bin or flash.default_image("node"))
@@ -158,13 +227,156 @@ def cmd_flash_group(args: argparse.Namespace) -> int:
         for port in targets:
             flash.write_image(port, image, esptool)
     boards = [pairing.wait_role(port, "node") for port in targets]
-    plan = group.plan(boards, new_key=args.new_key)
-    print(f"グループ {plan.gid} に {len(boards)} 台を登録しています（全機が再起動します）")
-    for b in group.register(boards, plan):
+    plan = group.plan(boards, new_key=args.new_key, gid=gid)
+    print(f"グループ {plan.gid} に {len(boards)} 台を登録しています（この {len(boards)} 台が"
+          "再起動します）")
+    done = group.register(boards, plan)
+    for b in done:
         print(f"{doctor.board_name(b)}: {b.port}  mac={doctor.mac_text(b.mac)}  fw={b.fw}")
     print(f"登録しました。鍵の控え: {group.store_path(plan.gid)}"
           "（人に渡さない・リポジトリに入れない）")
+    if away := [n for n, mac in plan.members.items() if mac not in {b.mac for b in boards}]:
+        print(f"つないでいない {names(away)} は、一覧に残します"
+              "（外すなら uv run csikit mesh remove <機番号>）")
+        tell_roster(done[0], plan.roster)
     print("次は uv run csikit mesh status")
+    return 0
+
+
+def node_number(text: str) -> int:
+    """機番号の引数（``N2`` か ``2``）."""
+    digits = text.upper().removeprefix("N")
+    if not digits.isdecimal() or not 1 <= int(digits) <= group.MAX_NODES:
+        raise argparse.ArgumentTypeError(f"機番号は N1〜N{group.MAX_NODES}: {text}")
+    return int(digits)
+
+
+def choose_group(gid: str | None, others: Sequence[ports.Board]) -> group.Group:
+    """足す・外す先のグループを決める（指定 → つないだほかの機 → 控えが 1 つだけならそれ）.
+
+    Raises:
+        CliError: 決められない。
+        group.GroupError: 控えが無い・別々のグループが混ざっている。
+    """
+    gids = {b.gid for b in others}
+    if gid is None and gids:
+        gid = group.pick_gid([], gids)
+    if gid is not None:
+        return group.need(gid)
+    saved = group.saved()
+    if len(saved) == 1:
+        return saved[0]
+    listed = "、".join(group.describe(g) for g in saved) or "なし"
+    raise CliError("どのグループか決められません。グループの機を 1 台つなぐか、"
+                   "--gid で指定してください"
+                   f"（控え: {listed}）")
+
+
+def newcomer(port: str | None, boards: Sequence[ports.Board], silent: Sequence[str]) -> str:
+    """足す基板のポート（指定が無ければ、グループに入っていない 1 台）.
+
+    Raises:
+        CliError: 見つからない・2 台以上ある・もう登録済み。
+    """
+    joined = {b.port: b for b in boards if is_grouped(b)}
+    if port is None:
+        found = [b.port for b in boards if b.port not in joined] + list(silent)
+        if len(found) != 1:
+            raise CliError(f"足す基板を 1 台だけつなぐか、--port で指定してください（候補: "
+                           f"{', '.join(found) or 'なし'}）")
+        return found[0]
+    if port in joined:
+        b = joined[port]
+        raise CliError(f"{port} は、もうグループ {b.gid} の N{b.node} です。"
+                       "別のグループに移すなら、先にその機を外してください"
+                       "（uv run csikit mesh remove・unpair）")
+    return port
+
+
+def ready_node(port: str, args: argparse.Namespace) -> ports.Board | None:
+    """足す基板を csi-node にする（もう入っていれば書き込まない。やめたら None）."""
+    found = ask_boards([port])
+    if found and found[0].role == "node":
+        return found[0]
+    esptool = flash.find_esptool()
+    image = flash.check_image(args.node_bin or flash.default_image("node"))
+    print(f"{port} には csi-node が入っていないので、書き込みます: {image}")
+    print("書き込むと、基板の元の中身・組・Wi-Fi の設定は消えます。"
+          "残すなら先に scripts/backup_flash.py で吸い出してください")
+    if not confirm("書き込みますか", args.yes):
+        print("やめました")
+        return None
+    flash.write_image(port, image, esptool)
+    return pairing.wait_role(port, "node")
+
+
+def cmd_mesh_add(args: argparse.Namespace) -> int:
+    """つないだ 1 台をグループに足す（``replace`` なら、その番号の機と交換する）."""
+    usb = [p for p in ports.list_ports() if p.chip is not None or p.device == args.port]
+    boards, silent = ports.find_boards(usb)
+    port = newcomer(args.port, boards, list(silent))
+    others = [b for b in boards if is_grouped(b) and b.port != port]
+    previous = choose_group(args.gid, others)
+    seen = max((b.roster for b in others if b.gid == previous.gid), default=0)
+    replaced: int | None = getattr(args, "node", None)
+    group.next_roster(previous, seen)  # 控えが古ければ、書き込む前に止める
+    if replaced is not None and replaced not in previous.members:
+        raise CliError(f"N{replaced} はグループ {previous.gid} にいません")
+    board = ready_node(port, args)
+    if board is None:
+        return 1
+    plan = group.with_member(previous, board, replaced, seen)
+    done = group.register([board], plan)[0]
+    print(f"グループ {plan.gid} に N{done.node}（{port}）を登録しました（全 {done.nodes} 台）")
+    tell_roster(done, plan.roster)
+    if replaced is not None and board.mac != previous.members[replaced]:
+        print(f"前の N{replaced} は、電源が入って電波が届けば、自分で登録と鍵を消します。"
+              "手元に無いなら、残りの全機をつないで "
+              "uv run csikit flash --group --pair-only --new-key")
+    return 0
+
+
+def cmd_mesh_remove(args: argparse.Namespace) -> int:
+    """1 台をグループから外す（つないだ 1 台を通して、電波で全機に伝える）."""
+    boards, _ = ports.find_boards(ports.list_ports())
+    joined = [b for b in boards if is_grouped(b)]
+    if not joined:
+        raise CliError("グループの機を 1 台つないでください（外す機でも、残る機でもよい）")
+    previous = choose_group(args.gid, joined)
+    inside = [b for b in joined if b.gid == previous.gid]
+    if not inside:
+        raise CliError(f"グループ {previous.gid} の機がつながっていません")
+    seen = max(b.roster for b in inside)
+    if args.node not in previous.members and seen < previous.roster:
+        plan = previous  # 前に途中で止まった。控えの一覧をもう一度配る
+    else:
+        plan = group.without(previous, args.node, seen)
+    carrier = min(inside, key=lambda b: (b.node == args.node, b.node))
+    print(f"グループ {plan.gid} から N{args.node} を外します。外した機は、登録と鍵を自分で消します"
+          "（後で mesh add で戻せます）")
+    if not confirm("外しますか", args.yes):
+        print("やめました")
+        return 1
+    before = mesh.status(carrier)
+    heard = carrier.node == args.node or any(
+        p.node == args.node and p.state == "ok" for p in before.peers)
+    group.save(plan)
+    reply = mesh.offer_roster(carrier, group.roster_command(plan))
+    if not reply.ok and reply.reason != "not_newer":
+        print(refused(reply), file=sys.stderr)
+        return 1
+    if before.recording:
+        print("記録中なので、記録を止めた後に反映されます", file=sys.stderr)
+    elif carrier.node == args.node:
+        print("ほかの機に伝えてから、この機の登録を消しています", flush=True)
+        gone = pairing.wait_cleared(carrier)
+        print(f"N{args.node}（{gone.port}）を外しました")
+    else:
+        tell_roster(carrier, plan.roster)
+    if not heard:
+        print(f"注意: N{args.node} の電波が届いていないので、その機にはまだ鍵が残っています。"
+              "電源が入って電波が届けば、自分で消します。手元に無いなら、残りの全機をつないで "
+              "uv run csikit flash --group --pair-only --new-key", file=sys.stderr)
     return 0
 
 
@@ -172,8 +384,8 @@ def cmd_flash(args: argparse.Namespace) -> int:
     """書き込んで組ませる."""
     if args.group:
         return cmd_flash_group(args)
-    if args.ports or args.node_bin or args.new_key:
-        raise CliError("--ports・--node-bin・--new-key は --group と一緒に使います")
+    if args.ports or args.node_bin or args.new_key or args.gid:
+        raise CliError("--ports・--node-bin・--new-key・--gid は --group と一緒に使います")
     tx_port, rx_port = resolve_pair_ports(args)
     if not args.pair_only:
         esptool = flash.find_esptool()
@@ -250,6 +462,9 @@ def grouped_node(port: str | None) -> ports.Board | None:
     return next((b for b in found if b.role == "node" and b.paired), None)
 
 
+ROSTER_NOTES = {"old": "  一覧が古い（自動で追いつく）",
+                "new": "  一覧が新しい（この機が追いつく）",
+                "differs": "  一覧が食い違う"}
 SD_NAMES = {"no_card": "カードなし", "ready": "待機", "recording": "記録中",
             "error": "書けない（立て直し中）"}
 
@@ -388,13 +603,19 @@ def cmd_mesh_status(args: argparse.Namespace) -> int:
           f"{sum(p.state == 'ok' for p in st.peers) + 1}/{st.nodes} 台・ch{st.channel}"
           f"・{f'記録中（sid {st.sid}）' if st.recording else '記録していない'}")
     print(f"  N{st.node}: この機  SD {SD_NAMES.get(st.sd, st.sd)}{_power_text(st.tx_power_dbm)}"
-          f"  日時 {st.now}")
-    names = {"ok": "見える", "lost": "見失った", "never": "まだ見えない"}
+          f"  日時 {st.now}  一覧の版 {st.roster}"
+          f"{f'（止まったら版 {st.roster_next}）' if st.roster_next else ''}")
+    states = {"ok": "見える", "lost": "見失った", "never": "まだ見えない"}
     for p in st.peers:
         detail = ("" if p.state == "never" else
                   f"  RSSI {p.rssi_dbm} dBm  欠け {p.loss_ratio:.1%}  合図 {p.heard_ms} ms 前"
-                  f"  SD {SD_NAMES.get(p.sd, p.sd)}{_power_text(p.tx_power_dbm)}")
-        print(f"  N{p.node}: {names.get(p.state, p.state)}{detail}")
+                  f"  SD {SD_NAMES.get(p.sd, p.sd)}{_power_text(p.tx_power_dbm)}"
+                  f"{ROSTER_NOTES.get(p.listing, '')}")
+        print(f"  N{p.node}: {states.get(p.state, p.state)}{detail}")
+    if any(p.listing == "differs" for p in st.peers):
+        print("一覧の中身が食い違う機があります。つないで uv run csikit flash --group --pair-only",
+              file=sys.stderr)
+        return 1
     if not st.complete:
         print("見えない機は、電源・距離・登録（csikit doctor）を確かめてください", file=sys.stderr)
         return 1
@@ -570,6 +791,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"--group の .bin（既定: {flash.default_image('node')}）")
     p.add_argument("--new-key", action="store_true",
                    help="--group で、番号と鍵を新しく作る（1 台失くした・控えが無いとき）")
+    p.add_argument("--gid", help="--group で、引き継ぐグループの番号（既定: 基板と控えから決める）")
     p.add_argument("--yes", action="store_true", help="書き込みの確認を聞かない")
     p.set_defaults(func=cmd_flash)
 
@@ -608,6 +830,23 @@ def build_parser() -> argparse.ArgumentParser:
     m = mesh_sub.add_parser("status", help="グループの全機が電波で見えるか")
     m.add_argument("--port", help="つないだ 1 台のポート（既定: WHO で探す）")
     m.set_defaults(func=cmd_mesh_status)
+    for name, text in (("add", "つないだ 1 台をグループに足す（ほかの機には電波で伝わる）"),
+                       ("replace", "つないだ 1 台を、その番号の機と交換する")):
+        m = mesh_sub.add_parser(name, help=text)
+        if name == "replace":
+            m.add_argument("node", type=node_number, help="交換する機番号（例: N2）")
+        m.add_argument("--port", help="足す基板のポート（既定: グループに入っていない 1 台）")
+        m.add_argument("--gid", help="グループの番号（既定: つないだほかの機か、控えから決める）")
+        m.add_argument("--node-bin", type=Path,
+                       help="csi-node でなければ書き込む .bin"
+                            f"（既定: {flash.default_image('node')}）")
+        m.add_argument("--yes", action="store_true", help="書き込みの確認を聞かない")
+        m.set_defaults(func=cmd_mesh_add)
+    m = mesh_sub.add_parser("remove", help="1 台をグループから外す（その機の登録と鍵も消える）")
+    m.add_argument("node", type=node_number, help="外す機番号（例: N3）")
+    m.add_argument("--gid", help="グループの番号（既定: つないだ機から決める）")
+    m.add_argument("--yes", action="store_true", help="確認を聞かない")
+    m.set_defaults(func=cmd_mesh_remove)
     m = mesh_sub.add_parser("start", help="全機の SD の記録を始める")
     m.add_argument("--port", help="つないだ 1 台のポート（既定: WHO で探す）")
     m.set_defaults(func=cmd_mesh_start)

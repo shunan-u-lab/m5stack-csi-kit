@@ -141,6 +141,27 @@ inline const char *clear() {
   return ok ? nullptr : "nvs_clear";
 }
 
+// 新しい一覧だけを置き換える（鍵・起動回数・役割・チャンネル・記録の状態は残す）。読み戻して確かめる。
+// NVS は 1 つの値を「新しいものを書き終えてから古いものを消す」ので、途中で電源が切れても、
+// 前の一覧か新しい一覧のどちらかが残る。
+// seen は、機番号の MAC が変わった所だけ 0 に戻す（前の機の起動回数で、新しい機の命令を捨てない）
+inline bool save_config(const Config &cfg, const State &now) {
+  Preferences p;
+  if (!p.begin(NVS_NS, false)) return false;
+  Config back;
+  bool ok = p.putBytes(PREF_CFG, &cfg, sizeof(cfg)) == sizeof(cfg) &&
+            p.getBytes(PREF_CFG, &back, sizeof(back)) == sizeof(back) && memcmp(&back, &cfg, sizeof(cfg)) == 0;
+  if (ok) {
+    uint32_t seen[MAX_NODES] = {};
+    for (size_t i = 0; i < MAX_NODES; i++) {
+      if (memcmp(cfg.macs[i], now.cfg.macs[i], MAC_LEN) == 0) seen[i] = now.seen[i];
+    }
+    ok = p.putBytes(PREF_SEEN, seen, sizeof(seen)) == sizeof(seen);
+  }
+  p.end();
+  return ok;
+}
+
 inline bool save_role(uint8_t role) {
   Preferences p;
   if (!p.begin(NVS_NS, false)) return false;
