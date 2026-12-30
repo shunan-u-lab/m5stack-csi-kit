@@ -36,7 +36,7 @@
 //   SDLS・SDGET・SDRM・SDINFO・SDROTATE・SDEVENTS・SDFMT PACK|CSV   この機の SD（node_rec.h）
 //   REBOOT / WDTTEST   再起動 / ウォッチドッグの試験
 //   試験用のビルドだけ（CSI_NODE_TEST=1）: RATE <Hz>・REPLAY・FORGE・MUTE <秒>・LATE <ms>・REPLAYSTOP <秒>・SDFAULT <回数>・
-//   SLOT SAME（全機が同じ時刻に送る。わざとぶつける）
+//   SLOT SAME（全機が同じ時刻に送る。わざとぶつける）・SDSTEP <1|2|4|8>（SD の段だけを変える）
 //
 
 #include <Arduino.h>
@@ -2331,6 +2331,18 @@ static void command_rate(const char *arg) {
   note_printf("# ack cmd=RATE hz=%lu\n", hz);
 }
 
+// 試験用: SD に残す段だけを変える。台数の多いグループでは USB と SD の段が違うので、少ない台数で同じ形を作る。
+// 先に STEP で USB の段を決める（STEP は両方を変え、自動の切り替えを止める）
+static void command_sd_step(const char *arg) {
+  unsigned long v = 0;
+  if (g_step_auto || !csi_group::parse_uint(arg, 1, csi_group::MAX_STEP, &v) || !csi_group::valid_step(v)) {
+    note_printf("# err cmd=SDSTEP reason=%s\n", g_step_auto ? "auto" : "bad_arg");
+    return;
+  }
+  g_sd_step = static_cast<uint8_t>(v);
+  note_printf("# ack cmd=SDSTEP step=%u sd_step=%u\n", g_step, g_sd_step);
+}
+
 // 試験用: 直前に送った制御パケットをそのまま流し直す（他の機の ctrl_replay が増えるはず）
 static void command_replay() {
   radio_send(&g_last_sent, sizeof(g_last_sent), false, 0);
@@ -2465,6 +2477,8 @@ static void handle_command(char *line) {
 #if CSI_NODE_TEST
   } else if (strncmp(line, "RATE ", 5) == 0) {
     command_rate(line + 5);
+  } else if (strncmp(line, "SDSTEP ", 7) == 0) {
+    command_sd_step(line + 7);
   } else if (strcmp(line, "REPLAY") == 0) {
     command_replay();
   } else if (strcmp(line, "FORGE") == 0) {
