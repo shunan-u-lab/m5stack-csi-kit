@@ -129,6 +129,8 @@ uv run csikit flash --tx-port <T1 にするポート> --rx-port <R1 にするポ
 組ませています（両方が再起動します。受信機は最大 40 秒ほどかかります）
 送信機（T1）: /dev/ttyACM0  mac=02:00:00:00:00:01  fw=1028-a74b527
 受信機（R1）: /dev/ttyACM1  mac=02:00:00:00:00:02  fw=1028-a74b527
+PC の日時を教えました（電源を入れ直すと忘れます）
+Wi-Fi の設定は、書き込みで消えています。起動のときに時刻を取るなら、入れ直してください: uv run python scripts/sd_fetch.py --port /dev/ttyACM1 wifi --ssid <Wi-Fi の名前>
 組ませました。次は uv run csikit monitor
 ```
 

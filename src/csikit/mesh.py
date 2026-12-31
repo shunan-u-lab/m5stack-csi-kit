@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -134,10 +134,11 @@ class Status:
     roster: int = 0  # この 1 台が使っている一覧の版
     roster_next: int = 0  # 記録が止まるのを待っている、新しい一覧の版（0 = 無し）
 
-    def behind(self, roster: int) -> list[int]:
-        """一覧が ``roster`` より古い（か、分からない）機番号."""
+    def behind(self, roster: int, ignore: Collection[int] = ()) -> list[int]:
+        """一覧が ``roster`` より古い（か、分からない）機番号（``ignore`` は数えない）."""
         own = [self.node] if self.roster < roster else []
-        return sorted(own + [p.node for p in self.peers if p.state != "ok" or p.roster < roster])
+        return sorted(own + [p.node for p in self.peers if p.node not in ignore
+                             and (p.state != "ok" or p.roster < roster)])
 
     @property
     def complete(self) -> bool:
@@ -209,6 +210,21 @@ def time_command(now: datetime | None = None) -> str:
     return f"TIME {int(t.timestamp() * 1000)} {int(offset.total_seconds()) if offset else 0}"
 
 
+def teach_time(board: ports.Board, opener: ports.Opener = ports.open_no_reset,
+               clock: Callable[[], float] = time.monotonic,
+               sleep: Callable[[float], None] = time.sleep) -> control.Reply:
+    """PC の日時を 1 台に教える（csi-node なら、電波でほかの機にも伝わる）.
+
+    Raises:
+        control.ControlError: 応答が無い。
+    """
+    command = time_command()
+    if board.role == "rx":  # csi-rx は秒で受ける
+        _, ms, offset = command.split()
+        command = f"TIME {int(ms) // 1000} {offset}"
+    return control.send(board, command, opener, clock, sleep)
+
+
 def start(board: ports.Board, opener: ports.Opener = ports.open_no_reset,
           clock: Callable[[], float] = time.monotonic,
           sleep: Callable[[float], None] = time.sleep) -> control.Reply:
@@ -265,14 +281,15 @@ def offer_roster(board: ports.Board, command: str,
     return control.send(board, command, opener, clock, sleep)
 
 
-def wait_roster(board: ports.Board, roster: int, timeout_sec: float = ROSTER_TIMEOUT_SEC,
+def wait_roster(board: ports.Board, roster: int, ignore: Collection[int] = (),
+                timeout_sec: float = ROSTER_TIMEOUT_SEC,
                 opener: ports.Opener = ports.open_no_reset,
                 clock: Callable[[], float] = time.monotonic,
                 sleep: Callable[[float], None] = time.sleep) -> Status | None:
     """つないだ 1 台から見て、全機の一覧が ``roster`` 以上になるのを待つ.
 
     一覧を反映する機は再起動するので、途中で答えないことがある（そのまま待つ）。
-    記録中は反映されないので、待たずに返す。
+    記録中は反映されないので、待たずに返す。``ignore``（仮の相手の機番号）は待たない。
 
     Returns:
         最後に読めた様子（``behind`` で、まだ古い機が分かる）。1 回も読めなければ None。
@@ -285,7 +302,7 @@ def wait_roster(board: ports.Board, roster: int, timeout_sec: float = ROSTER_TIM
         except (control.ControlError, OSError):
             sleep(ROSTER_POLL_SEC)
             continue
-        if last.recording or not last.behind(roster):
+        if last.recording or not last.behind(roster, ignore):
             break
         sleep(ROSTER_POLL_SEC)
     return last

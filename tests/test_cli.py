@@ -156,6 +156,8 @@ def test_unpair_command_asks_then_clears_both(monkeypatch: pytest.MonkeyPatch,
     patch_control(monkeypatch, devices)
     monkeypatch.setattr("builtins.input", lambda prompt: "n")
     assert cli.main(["unpair"]) == 1 and tx.paired and rx.paired
+    rx.wifi = True
     assert cli.main(["unpair", "--yes"]) == 0
-    assert not tx.paired and not rx.paired
+    assert not tx.paired and not rx.paired and not rx.wifi
+    assert "WIFICLEAR" not in tx.received
     assert "--pair-only" in capsys.readouterr().out

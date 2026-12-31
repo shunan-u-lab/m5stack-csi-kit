@@ -145,7 +145,7 @@ def group_ports(args: argparse.Namespace) -> list[str]:
     if len(set(found)) != len(found):
         raise CliError("--ports に同じポートが 2 回あります")
     if not 1 <= len(found) <= group.MAX_NODES:
-        raise CliError(f"グループは {group.MIN_NODES}〜{group.MAX_NODES} 台です"
+        raise CliError(f"グループは 1〜{group.MAX_NODES} 台です"
                        f"（今は {len(found)} 台: {', '.join(found) or 'なし'}）")
     return found
 
@@ -168,12 +168,10 @@ def ask_boards(targets: Sequence[str]) -> list[ports.Board]:
     return found
 
 
-def previous_gid(args: argparse.Namespace, before: Sequence[ports.Board],
-                 count: int) -> str | None:
+def previous_gid(args: argparse.Namespace, before: Sequence[ports.Board]) -> str | None:
     """書き込む前に、引き継ぐグループを決めて、控えがあることを確かめる（書き込むと登録は消える）.
 
     Raises:
-        CliError: 1 台だけで、前のグループも分からない。
         group.GroupError: 決められない・控えが無い・控えが古い。
     """
     if args.new_key:
@@ -182,10 +180,6 @@ def previous_gid(args: argparse.Namespace, before: Sequence[ports.Board],
         gid = args.gid or group.pick_gid([b.mac for b in before],
                                          {b.gid for b in before if is_grouped(b)})
     if gid is None:
-        if count < group.MIN_NODES:
-            raise CliError(f"新しいグループは {group.MIN_NODES} 台以上で作ります"
-                           f"（今は {count} 台）。"
-                           "前のグループに戻すなら --gid <番号>、足すなら uv run csikit mesh add")
         return None
     saved = group.need(gid)
     group.next_roster(saved, max((b.roster for b in before if b.gid == gid), default=0))
@@ -197,28 +191,74 @@ def names(nodes: Sequence[int]) -> str:
     return "・".join(f"N{n}" for n in nodes)
 
 
-def tell_roster(board: ports.Board, roster: int) -> None:
+def dummy_nodes(gid: str) -> frozenset[int]:
+    """グループの仮の相手の機番号（この PC に控えが無ければ、分からないので空）."""
+    try:
+        saved = group.load(gid)
+    except group.GroupError:
+        return frozenset()
+    return saved.dummies if saved is not None else frozenset()
+
+
+def set_clock(board: ports.Board) -> None:
+    """登録の後の再起動で忘れた日時を、PC から教える（できなくても、登録は済んでいるので続ける）."""
+    try:
+        ok = mesh.teach_time(board).ok
+    except (control.ControlError, OSError):
+        ok = False
+    if ok:
+        print("PC の日時を教えました（電源を入れ直すと忘れます）")
+    else:
+        print("注意: 日時を教えられませんでした。液晶の時計が --:-- のままなら "
+              f"uv run python scripts/sd_fetch.py --port {board.port} time", file=sys.stderr)
+
+
+def tell_wifi(port: str) -> None:
+    """書き込みで Wi-Fi の設定が消えたことと、入れ直し方を知らせる."""
+    print("Wi-Fi の設定は、書き込みで消えています。起動のときに時刻を取るなら、入れ直してください: "
+          f"uv run python scripts/sd_fetch.py --port {port} wifi --ssid <Wi-Fi の名前>")
+
+
+def tell_dummy(plan: group.Group) -> None:
+    """1 台だけのグループなら、仮の相手が付いていることを知らせる."""
+    if plan.dummies:
+        print(f"1 台だけなので、仮の相手 {names(sorted(plan.dummies))} を付けました"
+              "（実在しない機。液晶には DUMMY と出る。"
+              "uv run csikit mesh add で本物の機と入れ替わる）")
+
+
+def without_dummies(nodes: str, dummies: frozenset[int]) -> str:
+    """応答の機番号の並び（``2,3``。無ければ ``-``）から、仮の相手を除く."""
+    return ",".join(n for n in nodes.split(",")
+                    if not (n.isdecimal() and int(n) in dummies)) or "-"
+
+
+def tell_roster(board: ports.Board, plan: group.Group) -> None:
     """新しい一覧が、電波で全機に伝わるのを待って知らせる."""
     print("新しい一覧を電波で配っています（受け取った機は 1 回再起動します）", flush=True)
-    st = mesh.wait_roster(board, roster)
+    roster = plan.roster
+    st = mesh.wait_roster(board, roster, plan.dummies)
     if st is None:
         print("様子を読めませんでした。uv run csikit mesh status で確かめてください",
               file=sys.stderr)
     elif st.recording:
         print("記録中なので、記録を止めた後に反映されます", file=sys.stderr)
-    elif late := st.behind(roster):
+    elif late := st.behind(roster, plan.dummies):
         print(f"注意: {names(late)} にはまだ伝わっていません。電源が入って電波が届けば、"
               "自動で追いつきます（csikit mesh status で確かめる）", file=sys.stderr)
     else:
-        print(f"全 {st.nodes} 台が新しい一覧（版 {st.roster}）になりました")
+        print(f"全 {len(plan.real)} 台が新しい一覧（版 {st.roster}）になりました")
 
 
 def cmd_flash_group(args: argparse.Namespace) -> int:
     """全機に csi-node を書き込み、グループに登録する."""
     targets = group_ports(args)
-    gid = previous_gid(args, ask_boards(targets), len(targets))
+    gid = previous_gid(args, ask_boards(targets))
     if gid is not None:
         print(f"グループ {gid} の番号・鍵・機番号を引き継ぎます（新しく作るなら --new-key）")
+    elif len(targets) == 1:
+        print("1 台だけの新しいグループを作ります。"
+              "ほかの機も入れるなら、全部つないでからやり直すか、後から uv run csikit mesh add")
     if not args.pair_only:
         esptool = flash.find_esptool()
         image = flash.check_image(args.node_bin or flash.default_image("node"))
@@ -240,10 +280,14 @@ def cmd_flash_group(args: argparse.Namespace) -> int:
         print(f"{doctor.board_name(b)}: {b.port}  mac={doctor.mac_text(b.mac)}  fw={b.fw}")
     print(f"登録しました。鍵の控え: {group.store_path(plan.gid)}"
           "（人に渡さない・リポジトリに入れない）")
-    if away := [n for n, mac in plan.members.items() if mac not in {b.mac for b in boards}]:
+    tell_dummy(plan)
+    if away := [n for n, mac in plan.real.items() if mac not in {b.mac for b in boards}]:
         print(f"つないでいない {names(away)} は、一覧に残します"
               "（外すなら uv run csikit mesh remove <機番号>）")
-        tell_roster(done[0], plan.roster)
+        tell_roster(done[0], plan)
+    set_clock(done[0])
+    if not args.pair_only:
+        tell_wifi(done[0].port)
     print("次は uv run csikit mesh status")
     return 0
 
@@ -324,9 +368,11 @@ def cmd_mesh_add(args: argparse.Namespace) -> int:
         return 1
     plan = group.with_member(previous, board, replaced, seen)
     done = group.register([board], plan)[0]
-    print(f"グループ {plan.gid} に N{done.node}（{port}）を登録しました（全 {done.nodes} 台）")
-    tell_roster(done, plan.roster)
-    if replaced is not None and board.mac != previous.members[replaced]:
+    print(f"グループ {plan.gid} に N{done.node}（{port}）を登録しました（全 {len(plan.real)} 台）")
+    tell_dummy(plan)
+    tell_roster(done, plan)
+    set_clock(done)
+    if replaced in previous.real and board.mac != previous.real[replaced]:
         print(f"前の N{replaced} は、電源が入って電波が届けば、自分で登録と鍵を消します。"
               "手元に無いなら、残りの全機をつないで "
               "uv run csikit flash --group --pair-only --new-key")
@@ -344,7 +390,7 @@ def cmd_mesh_remove(args: argparse.Namespace) -> int:
     if not inside:
         raise CliError(f"グループ {previous.gid} の機がつながっていません")
     seen = max(b.roster for b in inside)
-    if args.node not in previous.members and seen < previous.roster:
+    if args.node not in previous.real and seen < previous.roster:
         plan = previous  # 前に途中で止まった。控えの一覧をもう一度配る
     else:
         plan = group.without(previous, args.node, seen)
@@ -369,7 +415,9 @@ def cmd_mesh_remove(args: argparse.Namespace) -> int:
         gone = pairing.wait_cleared(carrier)
         print(f"N{args.node}（{gone.port}）を外しました")
     else:
-        tell_roster(carrier, plan.roster)
+        tell_roster(carrier, plan)
+    if carrier.node != args.node:
+        tell_dummy(plan)
     if not heard:
         print(f"注意: N{args.node} の電波が届いていないので、その機にはまだ鍵が残っています。"
               "電源が入って電波が届けば、自分で消します。手元に無いなら、残りの全機をつないで "
@@ -390,8 +438,10 @@ def cmd_mesh_swap(args: argparse.Namespace) -> int:
     if not confirm("入れ替えますか", args.yes):
         print("やめました")
         return 1
-    for b in group.register(inside, plan):
+    done = group.register(inside, plan)
+    for b in done:
         print(f"{doctor.board_name(b)}: {b.port}")
+    set_clock(done[0])
     print("入れ替えました。前の記録には、前の番号が残ります。"
           f"チャンネルは {control.HOME_CHANNEL} に戻りました")
     print("置いた場所を登録しているなら、番号が変わったので作り直してください"
@@ -482,6 +532,9 @@ def cmd_flash(args: argparse.Namespace) -> int:
     result = pairing.pair(tx, rx)
     for name, board in (("送信機（T1）", result.tx), ("受信機（R1）", result.rx)):
         print(f"{name}: {board.port}  mac={doctor.mac_text(board.mac)}  fw={board.fw}")
+    set_clock(result.rx)
+    if not args.pair_only:
+        tell_wifi(result.rx.port)
     print("組ませました。次は uv run csikit monitor")
     return 0
 
@@ -560,7 +613,9 @@ def need_grouped_node(port: str | None) -> ports.Board:
 
 def cmd_mesh_start(args: argparse.Namespace) -> int:
     """全機の SD の記録を始める."""
-    reply = mesh.start(need_grouped_node(args.port))
+    board = need_grouped_node(args.port)
+    dummies = dummy_nodes(board.gid)
+    reply = mesh.start(board)
     if not reply.ok:
         print(refused(reply), file=sys.stderr)
         return 1
@@ -568,7 +623,8 @@ def cmd_mesh_start(args: argparse.Namespace) -> int:
     print(f"記録を始めました（sid {f.get('sid')}。SD に記録中の機番号: {f.get('recording')}）")
     problems = [(f.get("no_card", "-"), "SD カードが無いので、記録しない機番号"),
                 (f.get("error", "-"), "SD に書けない機番号"),
-                (f.get("missing", "-"), "開始を受け取った返事が無い機番号（届けば後から始めます）")]
+                (without_dummies(f.get("missing", "-"), dummies),
+                 "開始を受け取った返事が無い機番号（届けば後から始めます）")]
     for nodes, text in problems:
         if nodes != "-":
             print(f"注意: {text}: {nodes}", file=sys.stderr)
@@ -577,12 +633,14 @@ def cmd_mesh_start(args: argparse.Namespace) -> int:
 
 def cmd_mesh_stop(args: argparse.Namespace) -> int:
     """全機の SD の記録を止める."""
-    reply = mesh.stop(need_grouped_node(args.port))
+    board = need_grouped_node(args.port)
+    reply = mesh.stop(board)
     if not reply.ok:
         print(refused(reply), file=sys.stderr)
         return 1
     print(f"記録を止めました（sid {reply.fields.get('sid')}。約 3 秒後にファイルが閉じます）")
-    if (missing := reply.fields.get("missing", "-")) != "-":
+    missing = without_dummies(reply.fields.get("missing", "-"), dummy_nodes(board.gid))
+    if missing != "-":
         print(f"注意: 停止を受け取った返事が無い機番号: {missing}"
               "（電波が届く所に戻れば止まります）", file=sys.stderr)
     return 0
@@ -590,13 +648,15 @@ def cmd_mesh_stop(args: argparse.Namespace) -> int:
 
 def cmd_mesh_mark(args: argparse.Namespace) -> int:
     """全機の記録に印を付ける."""
-    reply = mesh.mark(need_grouped_node(args.port), args.label)
+    board = need_grouped_node(args.port)
+    reply = mesh.mark(board, args.label)
     if not reply.ok:
         print(refused(reply), file=sys.stderr)
         return 1
     print(f"印 {args.label} を付けました（番号 {reply.fields.get('ev')}・"
           f"届いた機番号 {reply.fields.get('ok')}）")
-    if (missing := reply.fields.get("missing", "-")) != "-":
+    missing = without_dummies(reply.fields.get("missing", "-"), dummy_nodes(board.gid))
+    if missing != "-":
         print(f"注意: 印が届かなかった機番号: {missing}", file=sys.stderr)
     return 0
 
@@ -677,24 +737,29 @@ def cmd_mesh_status(args: argparse.Namespace) -> int:
     """グループの全機が電波で見えるかを出す."""
     board = need_grouped_node(args.port)
     st = mesh.status(board)
+    dummies = dummy_nodes(board.gid)
+    peers = [p for p in st.peers if p.node not in dummies]
     print(f"N{st.node}（{board.port}）から見たグループ {board.gid}: "
-          f"{sum(p.state == 'ok' for p in st.peers) + 1}/{st.nodes} 台・ch{st.channel}"
+          f"{sum(p.state == 'ok' for p in peers) + 1}/{st.nodes - len(dummies)} 台・ch{st.channel}"
           f"・{f'記録中（sid {st.sid}）' if st.recording else '記録していない'}")
     print(f"  N{st.node}: この機  SD {SD_NAMES.get(st.sd, st.sd)}{_power_text(st.tx_power_dbm)}"
           f"  日時 {st.now}  一覧の版 {st.roster}"
           f"{f'（止まったら版 {st.roster_next}）' if st.roster_next else ''}")
     states = {"ok": "見える", "lost": "見失った", "never": "まだ見えない"}
-    for p in st.peers:
+    for p in peers:
         detail = ("" if p.state == "never" else
                   f"  RSSI {p.rssi_dbm} dBm  欠け {p.loss_ratio:.1%}  合図 {p.heard_ms} ms 前"
                   f"  SD {SD_NAMES.get(p.sd, p.sd)}{_power_text(p.tx_power_dbm)}"
                   f"{ROSTER_NOTES.get(p.listing, '')}")
         print(f"  N{p.node}: {states.get(p.state, p.state)}{detail}")
-    if any(p.listing == "differs" for p in st.peers):
+    if dummies:
+        print(f"  {names(sorted(dummies))}: 仮の相手（実在しない機。1 台だけのグループに付く。"
+              "uv run csikit mesh add で本物の機と入れ替わる）")
+    if any(p.listing == "differs" for p in peers):
         print("一覧の中身が食い違う機があります。つないで uv run csikit flash --group --pair-only",
               file=sys.stderr)
         return 1
-    if not st.complete:
+    if any(p.state != "ok" for p in peers) or len(peers) + len(dummies) != st.nodes - 1:
         print("見えない機は、電源・距離・登録（csikit doctor）を確かめてください", file=sys.stderr)
         return 1
     return 0
@@ -717,6 +782,10 @@ def cmd_mesh_role(args: argparse.Namespace) -> int:
 def cmd_channel(args: argparse.Namespace) -> int:
     """2 台（グループなら全機）のチャンネルを変える."""
     rx = grouped_node(args.port) or receiver(args.port)
+    if rx.role == "node" and dummy_nodes(rx.gid):
+        raise CliError("1 台だけのグループでは、チャンネルを変えられません"
+                       "（仮の相手が了解しないため）。"
+                       "先に uv run csikit mesh add で機を足してください")
     reply = control.set_channel(rx, args.channel)
     if not reply.ok:
         print(refused(reply), file=sys.stderr)
@@ -764,12 +833,22 @@ def cmd_unpair(args: argparse.Namespace) -> int:
                        "uv run csikit doctor で確認してください")
     for b in boards:
         print(f"{doctor.board_name(b)}: {b.port}  mac={doctor.mac_text(b.mac)}")
-    print("組・グループの登録（相手の MAC と鍵）を消します。消した後は、無線の命令を受け付けません")
+    print("組・グループの登録（相手の MAC と鍵）と、Wi-Fi の設定を消します。"
+          "消した後は、無線の命令を受け付けません")
     if not confirm("消しますか", args.yes):
         print("やめました")
         return 1
     failed = 0
     for b in boards:
+        try:  # 組を消すと再起動するので、先に消す
+            wifi = control.clear_wifi(b)
+        except control.ControlError:
+            wifi = control.Reply(ok=False, fields={})
+        if wifi is not None and not wifi.ok:
+            print(f"{b.port}: Wi-Fi の設定を消せませんでした。設定してあるなら "
+                  f"uv run python scripts/sd_fetch.py --port {b.port} wifi --clear",
+                  file=sys.stderr)
+            failed += 1
         reply = control.unpair(b)
         if reply.ok:
             print(f"{b.port}: 消しました（再起動します）")
@@ -994,7 +1073,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     place.add_parser(sub)
 
-    p = sub.add_parser("unpair", help="つながっている M5Stack Basic の組（相手の MAC と鍵）を消す")
+    p = sub.add_parser(
+        "unpair",
+        help="つながっている M5Stack Basic の組（相手の MAC と鍵）と Wi-Fi の設定を消す")
     p.add_argument("--port", help="この 1 台だけ消す（既定: つないだ全機）")
     p.add_argument("--yes", action="store_true", help="確認を聞かない")
     p.set_defaults(func=cmd_unpair)

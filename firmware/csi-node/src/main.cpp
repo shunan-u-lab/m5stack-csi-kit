@@ -1162,8 +1162,8 @@ void setup() {
   Serial.write('\n');
   print_header(Serial);
 
-  char label[8] = "N-";
-  if (g_group.ok) snprintf(label, sizeof(label), "N%u", g_group.cfg.node);
+  char label[CSI_LCD_LABEL_LEN + 1] = "N-";  // 機番号とグループ番号（例: "N1 41d7"）
+  if (g_group.ok) snprintf(label, sizeof(label), "N%u %04x", g_group.cfg.node, g_group.cfg.gid);
   csi_lcd_begin(label, "CSI NODE", "fw " CSI_FW_VERSION);
   g_buttons.begin();
   speaker_init();
@@ -2622,8 +2622,12 @@ static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
     }
   } else if (alive < g_group.cfg.count) {
     st.level = CSI_LCD_WARN;
-    format_nodes(missing, sizeof(missing), others_mask() & ~alive_mask());
-    snprintf(st.state, sizeof(st.state), "%u/%u  no %.10s", alive, g_group.cfg.count, missing);
+    const uint16_t gone = others_mask() & ~alive_mask();
+    format_nodes(missing, sizeof(missing), gone);
+    // いないのが仮の相手だけなら DUMMY を添える（故障と見間違えないように）
+    const bool dummy = (gone & ~csi_group::dummy_mask(g_group.cfg)) == 0;
+    snprintf(st.state, sizeof(st.state), dummy ? "%u/%u no %.5s DUMMY" : "%u/%u  no %.10s", alive,
+             g_group.cfg.count, missing);
   } else {
     st.level = CSI_LCD_OK;
     snprintf(st.state, sizeof(st.state), "%u/%u OK", alive, g_group.cfg.count);
@@ -2651,7 +2655,9 @@ static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
   if (csi_text::format_sd(st.lines[4], sizeof(st.lines[4]), node_rec::view())) st.line_fg[4] = CSI_LCD_TEXT_RED;
   csi_lcd_format_uptime(st.lines[5], sizeof(st.lines[5]), millis());
   char iso[40];
-  if (node_time::format_iso(iso, sizeof(iso))) snprintf(st.state_right, sizeof(st.state_right), "%.5s", iso + 11);
+  // 日時を知らない間は --:--（再起動で忘れる。csi-rx と同じ）
+  const bool known = node_time::format_iso(iso, sizeof(iso));
+  snprintf(st.state_right, sizeof(st.state_right), "%.5s", known ? iso + 11 : "--:--");
 #if CSI_NODE_TEST
   static char s_shown[CSI_LCD_STATE_LEN + 1] = "";  // 試験用: 帯の文字が変わった時刻をシリアルで確かめる
   if (strcmp(s_shown, st.state) != 0) {

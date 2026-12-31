@@ -40,6 +40,7 @@ class FakeDevice:
     # 起動の途中の回数（その間に届いた命令は消える。読まれると起動の行を出し、
     # 受け口に化けた 1 文字を残す）
     boots: int = 0
+    wifi: bool = False  # 時刻の取得に使う Wi-Fi の設定があるか
     received: list[str] = field(default_factory=list)
     # role="node"（csi-node）だけが使う
     gid: str = "0000"
@@ -115,6 +116,11 @@ class FakeDevice:
         if line == "PAIRCLEAR" and self.has_pair_command:
             self.peer, self.key = ZERO_MAC, None
             return [f"{prefix} ack cmd=PAIRCLEAR restarting"]
+        if self.role == "rx" and line == "WIFICLEAR":
+            self.wifi = False
+            return ["# ack cmd=WIFICLEAR"]
+        if self.role == "rx" and _TIME.match(line):
+            return ["# ack cmd=TIME now=2027-01-15T14:00:00+09:00"]
         m = _CH.match(line)
         if m and self.role == "rx":
             ch = int(m.group(1))
@@ -167,6 +173,9 @@ class FakeDevice:
             self.gid, self.node, self.members, self.key, self.boot = "0000", 0, {}, None, 0
             self.roster = 0
             return ["# ack cmd=GROUPCLEAR restarting"]
+        if line == "WIFICLEAR":
+            self.wifi = False
+            return ["# ack cmd=WIFICLEAR"]
         if not self.paired:
             return [f"# err cmd={name} reason=no_key"]
         if m := _ROSTER.match(line):

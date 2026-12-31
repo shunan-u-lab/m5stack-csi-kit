@@ -5,6 +5,7 @@
 - ``set_tx_power``: 受信機に ``TXPS <dBm>`` を送り、送信機の出力を無線で変える。送信機は確認が
   来なければ 3 秒で元に戻る（firmware/csi-tx の README）。実際の出力は段階に丸められる
 - ``unpair``: ``PAIRCLEAR`` を送り、組（相手の MAC と鍵）を消す。M5Stack Basic は再起動する
+- ``clear_wifi``: ``WIFICLEAR`` を送り、時刻の取得に使う Wi-Fi の名前とパスワードを消す
 
 ポートは ``ports.open_no_reset`` で開く（再起動させない）。``PAIRSET`` はここからは送らない
 （鍵を扱うのは ``pairing`` だけ。古いファームは知らない命令の行をそのまま返すため）。
@@ -149,6 +150,20 @@ def unpair(board: ports.Board,
     """
     command = "GROUPCLEAR" if board.role == "node" else "PAIRCLEAR"
     return send(board, command, opener, clock, sleep)
+
+
+def clear_wifi(board: ports.Board,
+               opener: ports.Opener = ports.open_no_reset,
+               clock: Callable[[], float] = time.monotonic,
+               sleep: Callable[[float], None] = time.sleep) -> Reply | None:
+    """``WIFICLEAR`` を送り、Wi-Fi の設定を消す（送信機には Wi-Fi の設定が無いので None）.
+
+    Raises:
+        ControlError: 応答が無い（この命令の無い古いファームなど）。
+    """
+    if board.role == "tx":
+        return None
+    return send(board, "WIFICLEAR", opener, clock, sleep)
 
 
 def _need_role(board: ports.Board, role: str) -> None:

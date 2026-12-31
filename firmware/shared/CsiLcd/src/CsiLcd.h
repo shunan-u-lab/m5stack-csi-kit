@@ -36,9 +36,10 @@ struct CsiLcdStatus {
   uint16_t line_right_fg[CSI_LCD_LINES];
 };
 
+constexpr size_t CSI_LCD_LABEL_LEN = 8;     // 左上の名前の最大文字数（終端を除く。"N16 41d7"）
 constexpr size_t CSI_LCD_VERSION_LEN = 24;  // 版の最大文字数（終端を除く）
 
-// 液晶を初期化して描画タスクを起こす。label は機器番号（例: "T1"）、role は役割（例: "TRANSMITTER"）、
+// 液晶を初期化して描画タスクを起こす。label は機器番号（例: "T1"・"N1 41d7"。空白の後ろは水色）、role は役割（例: "TRANSMITTER"）、
 // version はファームウェアの版（例: "1007-db82545"。nullptr・空なら出さない）。
 // 失敗しても送受信は止めない（理由をシリアルに出して表示だけを諦める）。
 void csi_lcd_begin(const char *label, const char *role, const char *version = nullptr);
