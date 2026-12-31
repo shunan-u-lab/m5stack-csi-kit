@@ -63,7 +63,7 @@ uv run csikit unpair --port /dev/ttyACM0          # その 1 台の登録（鍵�
 | SD のファイルの形（`pack` 詰めた形・`csv`） | `pack` | `csikit mesh set sdformat csv …` | つないだ機（次のファイルから） | 残る |
 | SD のファイルを切り替える間隔（10〜86400 秒・`0` は切り替えない） | 3600 秒 | `csikit mesh set rotate 600 …` | つないだ機 | 初期値に戻る |
 | 日時 | なし | 登録・`csikit mesh start` のときに PC の日時を教える。知らない間、液晶の時計は `--:--` | **全機**（電波で伝わる） | 消える（ほかの機が知っていれば、すぐ教わる） |
-| NTP に使う Wi-Fi | なし | `scripts/sd_fetch.py --port … wifi --ssid …`（パスワードは入力を求められる） | つないだ 1 台 | 残る |
+| NTP に使う Wi-Fi（使う人だけ。グループの 1 台でよい。標準は PC から教える） | なし | `scripts/sd_fetch.py --port … wifi --ssid …`（パスワードは入力を求められる） | つないだ 1 台 | 残る |
 | 画面の明るさ（普通 → 暗い → 消灯） | 普通 | C ボタンを 1 秒押し続ける | その機 | 残る |
 | 機番号・グループ | — | `csikit flash --group`・`mesh add / replace / remove / swap` | 上の「書き込み直す・足す…」 | 残る |
 
