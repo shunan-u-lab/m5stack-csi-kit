@@ -2,7 +2,7 @@
 
 **開発中（`v0.2.0`）。** 全機が 100 Hz で電波を出しながら、グループの他の機の電波を受けて CSI を出します。
 どの 1 台で操作しても、全機の SD の記録が同時に始まり・止まり・印が付きます。
-設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 4（機番号の一覧の電波での配布に加え、機を置いた場所の登録）までです。
+設計は [ADR 0010](../../docs/decisions/0010-mesh-group-recording.md) の段階 5 までです。初めて使う人は、先に [チュートリアル 9 章](../../docs/tutorial/09_group_recording.md) を読んでください。
 1 対 1 で使うなら、今までどおり [csi-tx](../csi-tx/README.md)・[csi-rx](../csi-rx/README.md) を使ってください。両者は混ぜて使えません。
 
 ## 使い方
@@ -182,6 +182,10 @@ CSI の行は [csi-rx](../csi-rx/README.md) の `format=3` に、`<seq>` の次�
 
 ## 動作確認の状況
 
-M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29〜30・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)・[段階 3-1](../../docs/test-log/2026-12-29-stage3-ledger-merge.md)・[段階 3-2](../../docs/test-log/2026-12-29-stage3-2-clock-round.md)・[段階 3-3](../../docs/test-log/2026-12-30-stage3-3-slot-compare.md)・[段階 3-4](../../docs/test-log/2026-12-30-stage3-4-roster.md)・[段階 4](../../docs/test-log/2026-12-30-stage4-layouts.md)）。
-**未確認:** `STARTING`・`SAVING` の見え方、電源を切る・カードを抜く・部屋の外へ持ち出す、NTP、
-4 台以上、1 時間以上の連続、USB につながない機、Windows・Mac。
+M5Stack Basic 2 台と Gray 1 台で確認（2026-12-29〜31・Linux。[段階 1](../../docs/test-log/2026-12-29-stage1-csi-node.md)・[段階 2](../../docs/test-log/2026-12-29-stage2-group-recording.md)・[段階 3-1](../../docs/test-log/2026-12-29-stage3-ledger-merge.md)・[段階 3-2](../../docs/test-log/2026-12-29-stage3-2-clock-round.md)・[段階 3-3](../../docs/test-log/2026-12-30-stage3-3-slot-compare.md)・[段階 3-4](../../docs/test-log/2026-12-30-stage3-4-roster.md)・[段階 4](../../docs/test-log/2026-12-30-stage4-layouts.md)・[段階 5](../../docs/test-log/2026-12-31-stage5-long-run.md)）。
+
+- 3 台で 100 分（うち 2 台は PC につながない）: SD の取りこぼし 0・説明のつかない差 0
+- 5 台・9 台のときに 1 台が受けて書く量を、3 台でまねて 30 分ずつ: 取りこぼし 0
+- 記録中に電源を切る・SD カードを抜く・部屋の外へ持ち出す、`STARTING`・`SAVING` の見え方（[記録](../../docs/test-log/2026-12-30-hand-tests-power-card-carry.md)）
+
+**未確認:** 4 台以上の実機、100 分より長い記録、NTP、Windows・Mac。

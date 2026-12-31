@@ -34,10 +34,12 @@ The goal: with two M5Stack Basic boards, a PC and two USB cables — no router a
 | Use | Version |
 |---|---|
 | Record with **two boards** (one transmitter, one receiver) | [`v0.1.2`](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.2) |
-| Coordinated recording with three or more boards | Planned for `v0.2.0` (**not available yet**; [design proposal](docs/decisions/0010-mesh-group-recording.md), Japanese) |
+| Coordinated recording with three or more boards | In development on `main` as `v0.2.0` (**not released yet**). Draft guide: [tutorial chapter 9](docs/tutorial/09_group_recording.md); design: [ADR 0010](docs/decisions/0010-mesh-group-recording.md) (both Japanese) |
 
 `main` will change as development continues, so **get a specific version** (the command in step 1).
 `v0.1.2` stays available and works the same way after `v0.2.0` is released.
+
+Group size for `v0.2.0`: **tested on hardware with up to three boards.** The design limit is 16; 5 to 9 are recommended when every board transmits and receives (a calculated guideline; four or more boards are untested).
 
 - Use the same version for the firmware and the PC-side tools, and read the documentation included in that version
 - Fixes made in later versions are not added to `v0.1.2`
@@ -184,6 +186,7 @@ What is protected, what is not (passive sensing from the radio cannot be prevent
 | SD card recording (receiver) | With the original research firmware, the CSI lines on the SD card matched the serial output in count, content and order ([ADR 0006](docs/decisions/0006-sd-card-logging.md), Japanese). With this kit's firmware, all 6,299 lines of a one-minute recording matched, and import over USB worked (2026-12-29, M5Stack Gray as receiver; [log](docs/test-log/2026-12-29-m5stack-gray-as-receiver.md), Japanese). Long recordings are **not yet tested** |
 | M5Stack Gray (discontinued) | One unit as the receiver, with the unmodified Basic `.bin`: about 100 Hz, no drops inside the receiver (2026-12-29, [log](docs/test-log/2026-12-29-m5stack-gray-as-receiver.md), Japanese). **Not yet tested** as the transmitter |
 | `csikit monitor / record` | On Linux hardware: shows and records at about 100 Hz without resetting the receiver (2026-10-28; with this kit's firmware, 3 missing sequence numbers in a 20 s recording) |
+| Groups of three or more (`csi-node`, `v0.2.0` in development) | Two M5Stack Basic and one Gray: a 100-minute recording with no rows lost on SD and every missing row explained. The load one board sees in a group of 5 or 9, imitated with three boards, also ran for 30 minutes each with no losses (2026-12-31, Linux, [log](docs/test-log/2026-12-31-stage5-long-run.md), Japanese). **Four or more boards, Windows and macOS are untested** |
 | CI (Linux, Windows, macOS) | Tests and firmware builds pass (macOS on an Apple Silicon runner). Release tags run all three automatically; otherwise CI is started manually (Linux only or all three) |
 
 ## Repository layout
@@ -191,6 +194,7 @@ What is protected, what is not (passive sensing from the radio cannot be prevent
 ```
 firmware/csi-tx/     transmitter firmware (command list in its README)
 firmware/csi-rx/     receiver firmware (output format and SD card in its README)
+firmware/csi-node/   firmware for boards that both transmit and receive (groups of three or more, `v0.2.0` in development)
 firmware/shared/     parts shared by both (signing, pairing, display, watchdog)
 src/csikit/          PC side (csikit commands, loading recordings, metadata)
 scripts/             recording, import, compression and other tools
