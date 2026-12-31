@@ -10,7 +10,7 @@
 uv sync                                        # 依存
 uv run pytest -q && uv run ruff check . && uv run mypy src   # テスト・lint・型
 (cd firmware/csi-tx && pio run); (cd firmware/csi-rx && pio run)  # ファームのビルド（実機不要）
-(cd firmware/csi-node && pio run)              # 送受を兼ねる機（グループ用・v0.2.0 で開発中）
+(cd firmware/csi-node && pio run)              # 送受を兼ねる機（3 台以上のグループ用）
 uv run python scripts/make_dist.py             # 書き込み用の .bin を out/firmware/ に作る
 uv run csikit doctor                           # 実機の点検
 uv run csikit channel 6 / txpower 8 / unpair    # 受信機経由で 2 台に命令（src/csikit/control.py）

@@ -4,20 +4,21 @@
 cff-version: 1.2.0
 message: >-
   If you use this kit in a paper or presentation, please cite it as below.
-  State the release tag you used and the firmware version of both boards
+  State the release tag you used and the firmware version of every board
   (fw= in the output of `uv run csikit doctor`).
 type: software
 title: "M5Stack CSI Kit"
 abstract: >-
-  A kit for recording Wi-Fi channel state information (CSI) with two M5Stack Basic
-  boards and a PC: firmware for a transmitter and a receiver, and Python tools to
-  check, flash, monitor, record and load the data.
+  A kit for recording Wi-Fi channel state information (CSI) with M5Stack Basic
+  boards and a PC: firmware for a transmitter and a receiver, firmware for groups of
+  boards that both transmit and receive, and Python tools to check, flash, monitor,
+  record, merge and load the data.
 authors:
   - family-names: Yoshida
     given-names: Nobufumi
     affiliation: "Professional Graduate School of Information Science, Shunan University"
-version: "0.1.1"
-date-released: "2026-12-29"
+version: "0.2.0"
+date-released: "2026-12-31"
 repository-code: "https://github.com/shunan-u-lab/m5stack-csi-kit"
 license:
   - MIT

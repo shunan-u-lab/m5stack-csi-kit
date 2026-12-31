@@ -1,6 +1,6 @@
 [project]
 name = "m5stack-csi-kit"
-version = "0.1.1"
+version = "0.2.0"
 description = "M5Stack Basic 2 台で Wi-Fi CSI を記録するキット（書き込み・モニタ・記録）"
 readme = "README.md"
 requires-python = ">=3.10"
