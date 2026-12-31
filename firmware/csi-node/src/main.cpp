@@ -53,6 +53,7 @@
 #include <CsiClockCore.h>
 #include <CsiGroup.h>
 #include <CsiLcd.h>
+#include <CsiLcdText.h>
 #include <CsiPower.h>
 #include <CsiRecordCore.h>
 
@@ -1014,7 +1015,11 @@ static void format_mac(char out[13], const uint8_t mac[csi_group::MAC_LEN]) {
 // 記録の状態（loop だけが読み書きする。電波で配り、NVS にも残す）
 static csi_rec::RecState g_rec;
 static int64_t g_start_mesh = -1;   // 記録を始める時刻 [us]（共通の時計。-1 = 分からない）
+static uint32_t g_start_clock = 0;   // g_start_mesh を測った時計の番号（変わったら、その値は使えない）
 static uint32_t g_start_at_ms = 0;  // 記録を始める時刻 [ms]（millis）
+// 液晶の経過時間の起点 [ms]（esp_timer。負にもなる: 途中で再起動した機は、起動の前から数える）
+static int64_t g_rec_from_ms = 0;
+static bool g_rec_from_known = false;  // 起点がグループの開始の時刻か（false = この機が加わった時刻）
 static uint32_t g_open_sid = 0;     // 今の記録（0 = 無し。SD が無くても入る）
 
 // 起動時と SD のファイルの見出し。先頭の 2 行と # tx の行は csi-rx と同じ形（PC 側の読み取りをそのまま使うため）
@@ -1230,7 +1235,7 @@ static StateBody state_body() {
   b.clock_ref_age = c.ref_age;
   b.roster_digest = csi_group::roster_digest(g_group.cfg);
   b.mesh_us = c.mesh_us;
-  b.start_us = g_rec.rec != 0 ? g_start_mesh : -1;
+  b.start_us = g_rec.rec != 0 && g_start_clock != 0 && g_start_clock == c.clock ? g_start_mesh : -1;
   return b;
 }
 
@@ -1435,7 +1440,9 @@ static uint32_t g_join_until_ms = 0;
 static bool g_heard = false;             // 起動の後、仲間の合図を聞いた
 
 // 記録の状態を変える（自分の操作か、他の機から聞いた新しい状態）
-static void set_state(const csi_rec::RecState &next, uint32_t start_at_ms, int64_t start_mesh, uint8_t from) {
+// start_clock は start_mesh を測った時計の番号、known は start_at_ms がグループの開始の時刻か
+static void set_state(const csi_rec::RecState &next, uint32_t start_at_ms, int64_t start_mesh,
+                      uint32_t start_clock, bool known, uint8_t from) {
   g_rec = next;
   g_group.rec = next;
   // 電源が切れても続きから始められるように、配る前に残す。記録中のチャンネルも残す（起動したときに同じ所を聞く）
@@ -1446,6 +1453,9 @@ static void set_state(const csi_rec::RecState &next, uint32_t start_at_ms, int64
   }
   g_start_at_ms = start_at_ms;
   g_start_mesh = start_mesh;
+  g_start_clock = start_clock;
+  g_rec_from_ms = esp_timer_get_time() / US_PER_MS + static_cast<int32_t>(start_at_ms - millis());
+  g_rec_from_known = known;
   g_burst = STATE_BURST;
   if (next.rec != 0 && next.sid != g_open_sid) g_rows_started = false;  // 前の記録の値を画面に出さない
   g_mark_flash_until_ms = millis();  // 「MARK n OK」が残っていても、開始・停止をすぐ画面に出す
@@ -1478,7 +1488,7 @@ static void command_start(const char *source, bool reply) {
   int64_t start = now + START_DELAY_MS * US_PER_MS;
   start -= start % csi_clock::ROUND_US;
   set_state(next, millis() + (ready ? static_cast<uint32_t>((start - now) / US_PER_MS) : START_DELAY_MS),
-            ready ? start : -1, next.by);
+            ready ? start : -1, ready ? g_clock.clock() : 0, true, next.by);
 }
 
 static void command_stop(const char *source, bool reply) {
@@ -1496,7 +1506,7 @@ static void command_stop(const char *source, bool reply) {
   next.by = g_group.cfg.node;
   g_ack_cmd = reply ? "MSTOP" : nullptr;
   note_printf("# mesh stop source=%s\n", source);
-  set_state(next, millis(), -1, next.by);
+  set_state(next, millis(), -1, 0, true, next.by);
 }
 
 // 帳簿を 1 行書く（# ledger）。rx_us は、この行を書いた機の受信時刻（まだ何も受けていなければ -1）
@@ -1604,6 +1614,19 @@ static void handle_roster_version(const CtrlEvent &ev, const StateBody &b) {
   if (have != best_roster()) schedule_roster();
 }
 
+// 途中から加わった機（再起動・後から電源を入れた）: 同じ記録の仲間から開始の時刻を受け取る（液晶の経過時間）
+static void adopt_start(const CtrlEvent &ev, const StateBody &b) {
+  if (g_rec.rec == 0 || g_rec_from_known || b.rec == 0 || b.sid != g_rec.sid) return;
+  if (b.clock == 0 || b.start_us < 0 || b.mesh_us < b.start_us) return;
+  // 同じ合図に載った 2 つの時刻の差なので、この機の時計が揃う前でも使える
+  const int64_t elapsed_ms = (b.mesh_us - b.start_us) / US_PER_MS + (millis() - ev.rx_ms);
+  g_rec_from_ms = esp_timer_get_time() / US_PER_MS - elapsed_ms;
+  g_rec_from_known = true;
+  g_start_mesh = b.start_us;
+  g_start_clock = b.clock;
+  note_printf("# mesh elapsed from=%u ms=%lld\n", ev.node, (long long)elapsed_ms);
+}
+
 // 他の機の合図: 新しい記録の状態を採り、日時を受け取る
 static void handle_state(const CtrlEvent &ev) {
   StateBody b;
@@ -1629,7 +1652,10 @@ static void handle_state(const CtrlEvent &ev) {
   next.sid = b.sid;
   next.rec = b.rec != 0 ? 1 : 0;
   next.by = b.by;
-  if (!csi_rec::newer(next, g_rec)) return;
+  if (!csi_rec::newer(next, g_rec)) {
+    adopt_start(ev, b);
+    return;
+  }
   // 一覧の古い機の記録には加わらない（その機はこちらの電波を数えない。止まって一覧が揃ってから従う）
   if (next.rec != 0 && g_peer_state[ev.node - 1].roster < g_group.cfg.roster) return;
   uint32_t start_at_ms = ev.rx_ms + b.start_in_ms;
@@ -1639,7 +1665,8 @@ static void handle_state(const CtrlEvent &ev) {
     const int64_t left_ms = (b.start_us - now) / US_PER_MS;
     if (left_ms >= 0 && left_ms <= 2 * START_DELAY_MS) start_at_ms = millis() + static_cast<uint32_t>(left_ms);
   }
-  set_state(next, start_at_ms, b.start_us, ev.node);
+  set_state(next, start_at_ms, b.start_us, b.clock, b.start_in_ms > 0, ev.node);
+  adopt_start(ev, b);
 }
 
 // 受信の一覧（# rxlist）と送信の一覧（# txlist）の書き出し。all ならたまりかけの分も出す
@@ -1872,6 +1899,7 @@ static void poll_join() {
   }
   g_joining = false;
   g_start_at_ms = millis();
+  if (!g_rec_from_known) g_rec_from_ms = esp_timer_get_time() / US_PER_MS;
   note_printf("# mesh join heard=%u rec=%u sid=%08lx epoch=%lu time_source=%s\n", g_heard ? 1u : 0u,
               g_rec.rec, (unsigned long)g_rec.sid, (unsigned long)g_rec.epoch, node_time::source_name());
 }
@@ -2600,16 +2628,27 @@ static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
     st.level = CSI_LCD_OK;
     snprintf(st.state, sizeof(st.state), "%u/%u OK", alive, g_group.cfg.count);
   }
-  snprintf(st.lines[0], sizeof(st.lines[0]), "%02x:%02x:%02x:%02x:%02x:%02x", g_mac[0], g_mac[1],
-           g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
+  if (g_rec.rec != 0 && !g_joining && g_rows_started) {
+    // 1 行目: グループの記録の経過時間と、印の数。この機が書いていなければ REC とは出さない
+    const int64_t ms = esp_timer_get_time() / US_PER_MS - g_rec_from_ms;
+    const bool writing = node_rec::state() == node_rec::Sd::RECORDING;
+    char hms[16];
+    csi_text::format_hms(hms, sizeof(hms), ms > 0 ? static_cast<uint32_t>(ms / 1000) : 0);
+    snprintf(st.lines[0], sizeof(st.lines[0]), "%s %s", writing ? "REC" : "TIME", hms);
+    if (writing) st.line_fg[0] = CSI_LCD_TEXT_RED;
+    if (g_mark_count > 0) {
+      snprintf(st.lines_right[0], sizeof(st.lines_right[0]), "MARK %lu", (unsigned long)g_mark_count);
+    }
+  } else {
+    snprintf(st.lines[0], sizeof(st.lines[0]), "%02x:%02x:%02x:%02x:%02x:%02x", g_mac[0], g_mac[1],
+             g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
+  }
   snprintf(st.lines[1], sizeof(st.lines[1]), "CH %u  %s  1/%u", g_channel,
            csi_group::role_name(g_group.role), g_step);
   snprintf(st.lines_right[1], sizeof(st.lines_right[1]), "%.1fdBm", g_tx_qdbm / QDBM_PER_DBM);
   snprintf(st.lines[2], sizeof(st.lines[2]), "send %.0f  recv %.0f Hz", send_hz, recv_hz);
   snprintf(st.lines[3], sizeof(st.lines[3]), "loss %.1f%%  drop %lu", loss_pct, (unsigned long)g_dropped);
-  snprintf(st.lines[4], sizeof(st.lines[4]), "SD %s %.5s %.0fM", sd_name(node_rec::state()),
-           node_rec::file_name(), node_rec::total_bytes() / 1048576.0);
-  if (node_rec::state() == node_rec::Sd::RECORDING) st.line_fg[4] = CSI_LCD_TEXT_RED;
+  if (csi_text::format_sd(st.lines[4], sizeof(st.lines[4]), node_rec::view())) st.line_fg[4] = CSI_LCD_TEXT_RED;
   csi_lcd_format_uptime(st.lines[5], sizeof(st.lines[5]), millis());
   char iso[40];
   if (node_time::format_iso(iso, sizeof(iso))) snprintf(st.state_right, sizeof(st.state_right), "%.5s", iso + 11);
@@ -2618,6 +2657,9 @@ static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
   if (strcmp(s_shown, st.state) != 0) {
     strcpy(s_shown, st.state);
     note_printf("# lcd state=\"%s\"\n", st.state);
+  }
+  if (g_rec.rec != 0) {
+    note_printf("# lcd line1=\"%s|%s\" line5=\"%s\"\n", st.lines[0], st.lines_right[0], st.lines[4]);
   }
 #endif
   csi_lcd_post(st);

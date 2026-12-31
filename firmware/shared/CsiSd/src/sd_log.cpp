@@ -312,8 +312,10 @@ void unlock_bus() { xSemaphoreGive(g_bus); }
 
 uint64_t measure_free() {
   lock_bus();
-  const uint64_t free_b = SD.totalBytes() - SD.usedBytes();
+  const uint64_t card_b = SD.totalBytes();
+  const uint64_t free_b = card_b - SD.usedBytes();
   unlock_bus();
+  g_status.card_bytes = card_b;
   return free_b;
 }
 
@@ -637,6 +639,15 @@ bool begin(SemaphoreHandle_t bus_lock) {
   }
   g_status.free_bytes = measure_free();
   return true;
+}
+
+bool card_present() {
+  if (!g_ready || g_accept || !g_status.mounted) return g_status.mounted;
+  if (g_pdrv == 0xFF) return true;  // ドライブ番号が分からなければ、確かめられない
+  lock_bus();
+  const bool ok = (ff_sd_status(g_pdrv) & STA_NOINIT) == 0;
+  unlock_bus();
+  return ok;
 }
 
 bool remount() {

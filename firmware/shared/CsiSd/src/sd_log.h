@@ -62,6 +62,7 @@ struct Status {
   uint32_t buffer_high;        // バッファの最大の使用量 [byte]（このセッション）
   uint32_t errors;             // 書き込みの失敗の数（起動から）
   uint64_t free_bytes;         // 空き容量 [byte]（取り付け時・停止時に測る）
+  uint64_t card_bytes;         // カードで使える全体の量 [byte]（空き容量と同じときに測る）
   uint32_t started_ms;         // セッションを始めた時刻 [ms]（millis）
   char last_error[ERROR_LEN];  // 最後の失敗の理由
   int last_errno;              // 最後の失敗の errno（0 = なし）
@@ -152,6 +153,10 @@ void abort();
 
 // カードを付け直す（SD.end → SD.begin。ドライバも包み直す）。セッション外で呼ぶ。カードが無ければ false。
 bool remount();
+
+// 記録していない間に、カードがまだ差さっているかを問い合わせる（記録中は問い合わせず mounted を返す）。
+// 差さっていれば 1 ms ほど、抜けていれば 0.3 秒ほど待つ（ドライバが 3 回聞き直すため）。
+bool card_present();
 
 // セッション中で、書き込みに失敗している（first_error がある）。立て直しの合図
 bool failed();
