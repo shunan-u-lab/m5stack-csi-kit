@@ -68,8 +68,8 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def run(exe: Path, *args: object) -> str:
     """1 回呼んで出力を返す."""
-    return subprocess.run([str(exe), *map(str, args)], check=True, capture_output=True, text=True,
-                          timeout=BUILD_TIMEOUT_SEC).stdout
+    return subprocess.run([str(exe), *map(str, args)], check=True, capture_output=True,
+                          encoding="utf-8", timeout=BUILD_TIMEOUT_SEC).stdout
 
 
 @pytest.mark.parametrize(("sec", "want"), [
