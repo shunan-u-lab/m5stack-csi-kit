@@ -1162,8 +1162,8 @@ void setup() {
   Serial.write('\n');
   print_header(Serial);
 
-  char label[8] = "N-";
-  if (g_group.ok) snprintf(label, sizeof(label), "N%u", g_group.cfg.node);
+  char label[CSI_LCD_LABEL_LEN + 1] = "N-";  // 機番号とグループ番号（例: "N1 41d7"）
+  if (g_group.ok) snprintf(label, sizeof(label), "N%u %04x", g_group.cfg.node, g_group.cfg.gid);
   csi_lcd_begin(label, "CSI NODE", "fw " CSI_FW_VERSION);
   g_buttons.begin();
   speaker_init();

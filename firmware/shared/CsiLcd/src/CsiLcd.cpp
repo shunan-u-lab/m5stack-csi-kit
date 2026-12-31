@@ -38,7 +38,7 @@ constexpr BaseType_t TASK_CORE = 0;     // Arduino の loop（コア 1）から�
 M5GFX g_display;
 QueueHandle_t g_queue = nullptr;
 SemaphoreHandle_t g_bus_lock = nullptr;  // SD と共有する SPI バスの鍵（無ければ使わない）
-char g_label[8] = "";
+char g_label[CSI_LCD_LABEL_LEN + 1] = "";
 char g_role[16] = "";
 char g_version[CSI_LCD_VERSION_LEN + 1] = "";
 uint8_t g_bright_index = 0;
