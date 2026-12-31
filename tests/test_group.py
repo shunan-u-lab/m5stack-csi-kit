@@ -97,13 +97,11 @@ def test_clock_going_back_is_refused(tmp_path: Path) -> None:
     assert [len(d.received) for d in devices.values()] == before
 
 
-@pytest.mark.parametrize("case", ["one", "old", "mixed", "lost_copy", "broken_copy"])
+@pytest.mark.parametrize("case", ["old", "mixed", "lost_copy", "broken_copy"])
 def test_plan_refuses(tmp_path: Path, case: str) -> None:
     """登録できない組み合わせは、直し方つきで断る."""
     devices = nodes(M1, M2)
-    if case == "one":
-        devices.pop("p1")
-    elif case == "old":
+    if case == "old":
         devices["p1"] = FakeDevice("rx", M2)
     else:
         g, _ = register(devices, tmp_path)
@@ -113,7 +111,7 @@ def test_plan_refuses(tmp_path: Path, case: str) -> None:
             group.store_path(g.gid, tmp_path).unlink()
         else:
             group.store_path(g.gid, tmp_path).write_text('{"schema": 1}', encoding="utf-8")
-    words = {"one": "2〜16 台", "old": "csi-node 以外", "mixed": "別々のグループ",
+    words = {"old": "csi-node 以外", "mixed": "別々のグループ",
              "lost_copy": "--new-key", "broken_copy": "壊れて"}
     with pytest.raises(group.GroupError, match=words[case]):
         group.plan(boards_of(devices), base=tmp_path, now=lambda: NOW + 100)
@@ -227,10 +225,27 @@ def test_changing_members(tmp_path: Path) -> None:
         group.with_member(first, done[2], 2, now=lambda: NOW + 9)
     with pytest.raises(group.GroupError, match="いません"):
         group.without(first, 9)
-    with pytest.raises(group.GroupError, match="2 台より少なく"):
-        group.without(group.without(first, 3), 2)
+    alone = group.without(group.without(first, 3), 1)
+    assert alone.real == {2: M2} and alone.dummies == {1}
+    with pytest.raises(group.GroupError, match="最後の 1 台"):
+        group.without(alone, 2)
+    with pytest.raises(group.GroupError, match="いません"):
+        group.without(alone, 1)
     with pytest.raises(group.GroupError, match="古い"):
         group.without(first, 3, seen=first.roster + 1)
+
+
+def test_one_board_gets_a_dummy(tmp_path: Path) -> None:
+    """1 台だけなら仮の相手が付き、本物を足すとその番号に入れ替わる。書き直しても増えない."""
+    devices = nodes(M1)
+    first, done = register(devices, tmp_path)
+    assert first.members == {1: M1, 2: group.dummy_mac(2)} and done[0].nodes == 2
+    again, _ = register(devices, tmp_path, NOW + 100)
+    assert (again.gid, again.members) == (first.gid, first.members)
+    fresh = boards_of({"p": FakeDevice("node", M2)})[0]
+    pair = group.with_member(again, fresh, now=lambda: NOW + 200)
+    assert pair.members == {1: M1, 2: M2} and not pair.dummies
+    assert group.with_member(again, fresh, 2, now=lambda: NOW + 200).members == pair.members
 
 
 @pytest.fixture
@@ -273,8 +288,8 @@ def lab(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, FakeDevice
     monkeypatch.setattr(group, "register", lambda boards, g: real_register(
         boards, g, None, opener, identify, clock, clock.sleep))
     real_wait, real_role, real_clear = mesh.wait_roster, pairing.wait_role, pairing.wait_cleared
-    monkeypatch.setattr(mesh, "wait_roster", lambda b, r: real_wait(
-        b, r, clock=clock, sleep=clock.sleep))
+    monkeypatch.setattr(mesh, "wait_roster", lambda b, r, skip=(): real_wait(
+        b, r, skip, clock=clock, sleep=clock.sleep))
     monkeypatch.setattr(pairing, "wait_role", lambda p, r: real_role(
         p, r, identify, clock, clock.sleep))
     monkeypatch.setattr(pairing, "wait_cleared", lambda b: real_clear(
@@ -377,6 +392,43 @@ def test_cli_remove_can_be_repeated(lab: dict[str, FakeDevice]) -> None:
     assert lab["p0"].members == lab["p1"].members == {1: M1, 2: M2}
     assert not lab["p2"].paired
     assert cli.main(["mesh", "remove", "N3", "--yes"]) == 1
+
+
+def test_cli_one_board_group(lab: dict[str, FakeDevice],
+                             capsys: pytest.CaptureFixture[str]) -> None:
+    """1 台だけのグループを作り、状態・記録・チャンネルを見て、機を足すと仮の相手が消える."""
+    n1, n2 = lab.pop("p0"), lab.pop("p1")
+    n3 = lab["p2"]
+    assert cli.main(["flash", "--group", "--yes", "--new-key"]) == 0
+    out = capsys.readouterr().out
+    assert "1 台だけの新しいグループ" in out and "仮の相手 N2" in out
+    assert n3.members == {1: M3, 2: group.dummy_mac(2)}
+    n3.missing_nodes = "2"
+    assert cli.main(["mesh", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "1/1 台" in out and "N2: 仮の相手" in out
+    assert cli.main(["mesh", "start"]) == 0 and cli.main(["mesh", "stop"]) == 0
+    assert capsys.readouterr().err == ""
+    assert cli.main(["channel", "6"]) == 1
+    assert "1 台だけのグループ" in capsys.readouterr().err
+    n3.missing_nodes = "-"
+    wipe(n2)
+    lab["p1"] = n2
+    assert cli.main(["mesh", "add"]) == 0
+    assert "N2（p1）を登録しました（全 2 台）" in capsys.readouterr().out
+    assert n3.members == n2.members == {1: M3, 2: M2} and n1.gid != n2.gid
+
+
+def test_cli_remove_down_to_one(lab: dict[str, FakeDevice],
+                                capsys: pytest.CaptureFixture[str]) -> None:
+    """2 台から 1 台を外すと、残りに仮の相手が付き、外した機は登録を失う。最後の 1 台は外せない."""
+    assert cli.main(["mesh", "remove", "N3", "--yes"]) == 0
+    assert cli.main(["mesh", "remove", "N2", "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "仮の相手 N2" in out and "全 1 台が新しい一覧" in out
+    assert lab["p0"].members == {1: M1, 2: group.dummy_mac(2)} and not lab["p1"].paired
+    assert cli.main(["mesh", "remove", "N1", "--yes"]) == 1
+    assert "最後の 1 台" in capsys.readouterr().err
 
 
 def test_cli_swap(lab: dict[str, FakeDevice], capsys: pytest.CaptureFixture[str]) -> None:

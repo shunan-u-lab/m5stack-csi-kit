@@ -152,6 +152,19 @@ inline uint16_t member_mask(const Config &cfg) {
   return mask;
 }
 
+// 仮の相手（1 台だけのグループに csikit が付ける、実在しない機）の MAC の先頭。
+// src/csikit/group.py の DUMMY_PREFIX と同じ値にする
+constexpr uint8_t DUMMY_PREFIX[MAC_LEN - 1] = {0x02, 0xff, 0xff, 0xff, 0xff};
+
+// 仮の相手の集まり（ビット n - 1 = 機番号 n）。
+inline uint16_t dummy_mask(const Config &cfg) {
+  uint16_t mask = 0;
+  for (uint8_t i = 0; i < MAX_NODES; i++) {
+    if (memcmp(cfg.macs[i], DUMMY_PREFIX, sizeof(DUMMY_PREFIX)) == 0) mask |= static_cast<uint16_t>(1u << i);
+  }
+  return mask;
+}
+
 // ROSTER の引数を読む: <一覧の版> <機番号=MAC,…>。成功なら nullptr、失敗なら理由。arg は書き換わる。
 inline const char *parse_roster(char *arg, Config *cfg) {
   char *rest = arg;

@@ -85,7 +85,7 @@ def _group_of(args: argparse.Namespace, infos: list[sessions.FileInfo], source: 
             raise LayoutError("どのグループの配置か決められません。"
                               "--gid <番号> か --sid <記録> で指定してください")
         gid = known.pop()
-    return gid, sorted(group.need(gid).members)
+    return gid, sorted(group.need(gid).real)
 
 
 def cmd_new(args: argparse.Namespace, read: Callable[[str], str] = input) -> int:

@@ -2622,8 +2622,12 @@ static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
     }
   } else if (alive < g_group.cfg.count) {
     st.level = CSI_LCD_WARN;
-    format_nodes(missing, sizeof(missing), others_mask() & ~alive_mask());
-    snprintf(st.state, sizeof(st.state), "%u/%u  no %.10s", alive, g_group.cfg.count, missing);
+    const uint16_t gone = others_mask() & ~alive_mask();
+    format_nodes(missing, sizeof(missing), gone);
+    // いないのが仮の相手だけなら DUMMY を添える（故障と見間違えないように）
+    const bool dummy = (gone & ~csi_group::dummy_mask(g_group.cfg)) == 0;
+    snprintf(st.state, sizeof(st.state), dummy ? "%u/%u no %.5s DUMMY" : "%u/%u  no %.10s", alive,
+             g_group.cfg.count, missing);
   } else {
     st.level = CSI_LCD_OK;
     snprintf(st.state, sizeof(st.state), "%u/%u OK", alive, g_group.cfg.count);

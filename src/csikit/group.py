@@ -15,6 +15,8 @@
   PC の時計が戻っていて前の値以下になるなら、登録せずに止める
 - 書き込み直すと基板の登録は消える。元のグループは、書き込む前に読んだ番号（``gid``）か、
   控えの中の MAC から探す。つないでいない機は一覧に残す（外すのは ``without`` だけ）
+- 1 台だけのグループには、実在しない「仮の相手」（``dummy_mac``）を付ける。基板は 2 台以上の一覧しか
+  受け付けないため。本物の機を足すと、仮の相手と入れ替わる
 - 足す・外す・交換するときは、版を 1 つ上げた一覧を 1 台に渡せば、電波で全機に配られる
   （``ROSTER``。鍵は変わらないので含まない）
 
@@ -38,7 +40,9 @@ from pathlib import Path
 from csikit import pairing, ports
 
 MAX_NODES = 16  # 1 グループの上限 [台]（firmware/shared/CsiGroup の MAX_NODES）
-MIN_NODES = 2
+MIN_NODES = 2  # 基板が受け付ける一覧の下限 [台]（仮の相手も数える）
+# 仮の相手の MAC の先頭（組織が管理しない番号。ESP32 の工場出荷の MAC とは重ならない）
+DUMMY_PREFIX = "02ffffffff"
 GID_BYTES = 2  # グループ番号の長さ [byte]
 STORE_SCHEMA = 1  # 控えの形の版
 CONFIG_ENV = "CSIKIT_CONFIG_DIR"
@@ -63,6 +67,35 @@ class Group:
     key: str = field(repr=False)
     roster: int = 1  # 一覧の版（登録し直すたびに 1 増やす）
     boot_init: int = 0  # 最後に置いた起動回数の初期値（UNIX 秒）
+
+    @property
+    def dummies(self) -> frozenset[int]:
+        """仮の相手の機番号（いなければ空）."""
+        return frozenset(n for n, mac in self.members.items() if is_dummy(mac))
+
+    @property
+    def real(self) -> dict[int, str]:
+        """本物の機だけの一覧（機番号 → MAC）."""
+        return {n: mac for n, mac in self.members.items() if not is_dummy(mac)}
+
+
+def dummy_mac(node: int) -> str:
+    """仮の相手の MAC."""
+    return f"{DUMMY_PREFIX}{node:02x}"
+
+
+def is_dummy(mac: str) -> bool:
+    """仮の相手の MAC か."""
+    return mac.startswith(DUMMY_PREFIX)
+
+
+def pad(members: dict[int, str]) -> dict[int, str]:
+    """本物が 1 台だけなら、空いた小さい番号に仮の相手を付ける（2 台以上なら仮の相手を除く）."""
+    out = {n: mac for n, mac in members.items() if not is_dummy(mac)}
+    if len(out) < MIN_NODES:
+        node = next(n for n in range(1, MAX_NODES + 1) if n not in out)
+        out[node] = dummy_mac(node)
+    return dict(sorted(out.items()))
 
 
 def config_dir() -> Path:
@@ -189,22 +222,22 @@ def need(gid: str, base: Path | None = None) -> Group:
 def assign(macs: Sequence[str], previous: dict[int, str]) -> dict[int, str]:
     """機番号を割り当てる（前にいた MAC は同じ番号、新しい MAC は空いた小さい番号）.
 
-    前の一覧の機は、今つないでいなくても残す。
+    前の一覧の機は、今つないでいなくても残す。仮の相手の番号は、空いているものとして使う。
+    1 台だけなら仮の相手を付ける。
 
     Raises:
         GroupError: 台数が範囲外・MAC の形が違う・重なる。
     """
     if len(set(macs)) != len(macs) or not all(_MAC.match(m) for m in macs):
         raise GroupError("MAC の形が違うか、同じ基板が 2 回出てきました")
-    out = dict(previous)
-    new = [mac for mac in macs if mac not in previous.values()]
-    if not MIN_NODES <= len(out) + len(new) <= MAX_NODES:
-        raise GroupError(f"グループは {MIN_NODES}〜{MAX_NODES} 台です"
+    out = {n: mac for n, mac in previous.items() if not is_dummy(mac)}
+    new = [mac for mac in macs if mac not in out.values()]
+    if not 1 <= len(out) + len(new) <= MAX_NODES:
+        raise GroupError(f"グループは 1〜{MAX_NODES} 台です"
                          f"（今は {len(out) + len(new)} 台）")
-    free = iter(n for n in range(1, MAX_NODES + 1) if n not in previous)
-    for mac in new:
-        out[next(free)] = mac
-    return dict(sorted(out.items()))
+    free = [n for n in range(1, MAX_NODES + 1) if n not in out]
+    out.update(zip(free, new, strict=False))
+    return pad(out)
 
 
 def next_boot_init(boards: Sequence[ports.Board], previous: Group | None,
@@ -256,18 +289,18 @@ def with_member(previous: Group, board: ports.Board, node: int | None = None, se
 
 
 def without(previous: Group, node: int, seen: int = 0) -> Group:
-    """1 台を外したグループ.
+    """1 台を外したグループ（残りが 1 台なら、仮の相手が付く）.
 
     Raises:
-        GroupError: 番号が無い・2 台未満になる。
+        GroupError: 番号が無い・最後の 1 台。
     """
-    if node not in previous.members:
+    if node not in previous.real:
         raise GroupError(f"N{node} はグループ {previous.gid} にいません")
-    members = {n: mac for n, mac in previous.members.items() if n != node}
-    if len(members) < MIN_NODES:
-        raise GroupError(f"外すと {MIN_NODES} 台より少なくなります。"
-                         "全機の登録を消すなら uv run csikit unpair")
-    return replace(previous, members=members, roster=next_roster(previous, seen))
+    members = {n: mac for n, mac in previous.real.items() if n != node}
+    if not members:
+        raise GroupError(f"N{node} は最後の 1 台です。"
+                         "登録を消すなら uv run csikit unpair --port <ポート>")
+    return replace(previous, members=pad(members), roster=next_roster(previous, seen))
 
 
 def swapped(previous: Group, a: int, b: int, boards: Sequence[ports.Board],
@@ -286,7 +319,7 @@ def swapped(previous: Group, a: int, b: int, boards: Sequence[ports.Board],
         if node not in previous.members:
             raise GroupError(f"N{node} はグループ {previous.gid} にいません")
     here = {x.mac for x in boards}
-    if away := [n for n, mac in previous.members.items() if mac not in here]:
+    if away := [n for n, mac in previous.real.items() if mac not in here]:
         raise GroupError("入れ替えるときは、グループの全機を USB でつないでください"
                          f"（つないでいない機: {'・'.join(f'N{n}' for n in away)}）")
     members = dict(previous.members)

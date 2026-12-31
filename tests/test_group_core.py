@@ -45,9 +45,9 @@ int main(int argc, char **argv) {
       return 0;
     }
     uint8_t other[MAC_LEN] = {2, 0, 0, 0, 0, 0x99};
-    printf("ok gid=%04x node=%u roster=%u count=%u boot=%lu mask=%x me=%u stranger=%u key0=%02x",
-           c.gid, c.node, c.roster, c.count, (unsigned long)boot, member_mask(c), node_of(c, mac),
-           node_of(c, other), key[1]);
+    printf("ok gid=%04x node=%u roster=%u count=%u boot=%lu mask=%x dummy=%x ", c.gid, c.node,
+           c.roster, c.count, (unsigned long)boot, member_mask(c), dummy_mask(c));
+    printf("me=%u stranger=%u key0=%02x", node_of(c, mac), node_of(c, other), key[1]);
     return 0;
   }
   if (strcmp(cmd, "take") == 0) {
@@ -136,6 +136,15 @@ def test_roster_line_is_checked(core: Path, arg: str, reason: str) -> None:
     assert run(core, "take", M2, f"41d7 2 3 1={M1},2={M2} {BOOT} {KEY}", arg) == reason
 
 
+def test_dummy_is_known_to_the_firmware(core: Path) -> None:
+    """PC が 1 台だけのグループに付ける仮の相手を、ファームも見分ける（本物は数えない）."""
+    from csikit import group
+
+    g = group.Group("7f3a", group.assign([M1], {}), KEY, boot_init=BOOT)
+    got = run(core, "parse", M1, group.groupset_command(g, 1).removeprefix("GROUPSET "))
+    assert "count=2" in got and "mask=3 dummy=2 " in got
+
+
 def test_parse_accepts_what_the_pc_sends(core: Path) -> None:
     """PC 側（csikit.group）が作る行を、そのまま読める."""
     from csikit import group
@@ -144,7 +153,8 @@ def test_parse_accepts_what_the_pc_sends(core: Path) -> None:
     line = group.groupset_command(g, 2)
     assert line.startswith("GROUPSET ")
     assert run(core, "parse", M2, line.removeprefix("GROUPSET ")) == (
-        f"ok gid=41d7 node=2 roster=3 count=3 boot={BOOT} mask=8003 me=2 stranger=0 key0=11")
+        f"ok gid=41d7 node=2 roster=3 count=3 boot={BOOT} mask=8003 dummy=0 "
+        "me=2 stranger=0 key0=11")
 
 
 @pytest.mark.parametrize(("arg", "reason"), [
