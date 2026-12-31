@@ -312,8 +312,10 @@ void unlock_bus() { xSemaphoreGive(g_bus); }
 
 uint64_t measure_free() {
   lock_bus();
-  const uint64_t free_b = SD.totalBytes() - SD.usedBytes();
+  const uint64_t card_b = SD.totalBytes();
+  const uint64_t free_b = card_b - SD.usedBytes();
   unlock_bus();
+  g_status.card_bytes = card_b;
   return free_b;
 }
 

@@ -27,6 +27,7 @@ struct SdView {
   uint64_t bytes = 0;           // 今のファイルの量 [byte]
   uint64_t total_bytes = 0;     // この記録の量 [byte]（切り替え・立て直しの前のファイルも足す）
   uint64_t free_bytes = 0;      // 空き [byte]（カードを付けたとき・止めたときに測った値）
+  uint64_t card_bytes = 0;      // カードで使える全体の量 [byte]
   uint32_t rows_lost = 0;       // SD に書けずに捨てた CSI の行
 };
 
@@ -66,7 +67,7 @@ inline bool format_sd(char *out, size_t n, const SdView &v) {
   if (!v.mounted) {
     snprintf(out, n, "SD none");
   } else {
-    snprintf(out, n, "SD idle %.1fGB", v.free_bytes / BYTES_PER_GB);
+    snprintf(out, n, "SD idle %.1f/%.1fGB", v.free_bytes / BYTES_PER_GB, v.card_bytes / BYTES_PER_GB);
   }
   return false;
 }

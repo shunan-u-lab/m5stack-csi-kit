@@ -62,6 +62,7 @@ struct Status {
   uint32_t buffer_high;        // バッファの最大の使用量 [byte]（このセッション）
   uint32_t errors;             // 書き込みの失敗の数（起動から）
   uint64_t free_bytes;         // 空き容量 [byte]（取り付け時・停止時に測る）
+  uint64_t card_bytes;         // カードで使える全体の量 [byte]（空き容量と同じときに測る）
   uint32_t started_ms;         // セッションを始めた時刻 [ms]（millis）
   char last_error[ERROR_LEN];  // 最後の失敗の理由
   int last_errno;              // 最後の失敗の errno（0 = なし）

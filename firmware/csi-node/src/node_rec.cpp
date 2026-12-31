@@ -460,6 +460,7 @@ csi_text::SdView view() {
   v.bytes = st.bytes;
   v.total_bytes = g_lost_bytes + st.total_bytes;
   v.free_bytes = st.free_bytes;
+  v.card_bytes = st.card_bytes;
   v.rows_lost = g_rows_lost.load();
   return v;
 }
