@@ -1,7 +1,6 @@
-// 液晶の記録の行（経過時間・SD）の文字を作る。csi-node が使う。
+// 液晶の記録の行（経過時間・SD）の文字を作る。csi-node と csi-rx が使う。
 //
 // Arduino・ESP-IDF に頼らない（tests/test_lcd_text.py が PC の g++ でビルドして確かめる）。
-// 書式は csi-rx の液晶（firmware/csi-rx/README.md）に合わせる。
 #pragma once
 
 #include <stddef.h>
@@ -10,13 +9,14 @@
 
 namespace csi_text {
 
+constexpr uint32_t MS_PER_SEC = 1000;
 constexpr uint32_t SEC_PER_MIN = 60;
 constexpr uint32_t SEC_PER_HOUR = 3600;
 constexpr double BYTES_PER_MB = 1048576.0;
 constexpr double BYTES_PER_GB = 1073741824.0;
 constexpr uint64_t GB_FROM_BYTES = 1000ULL * 1048576ULL;  // これ以上は GB で出す（行に収まるように）
 
-// SD の様子（node_rec::view が埋める）
+// SD の様子（csi-node は node_rec::view、csi-rx は sd_view が埋める）
 struct SdView {
   bool mounted = false;
   bool recording = false;

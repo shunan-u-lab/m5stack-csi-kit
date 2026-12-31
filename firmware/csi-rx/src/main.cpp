@@ -102,6 +102,7 @@
 #if CSI_M5_LCD
 #include <CsiButtons.h>
 #include <CsiLcd.h>
+#include <CsiLcdText.h>
 #include <CsiPower.h>
 #endif
 // 液晶に出す機器番号と送信機の番号（M5Stack 用 env の build_flags で与える）
@@ -2109,6 +2110,30 @@ static void sd_start(const char *source) {
 static uint32_t g_sd_rotate_sec = SD_ROTATE_SEC_DEFAULT;  // ファイルを切り替える間隔 [sec]（0 = 切り替えない）
 static uint32_t g_sd_rotate_retry_ms = 0;  // 切り替えを頼めなかったとき、次に試す時刻 [ms]（millis。0 = すぐ）
 
+constexpr uint64_t BYTES_PER_MIB = 1024ULL * 1024ULL;  // [byte]（SDRM・sd card の応答の単位）
+constexpr uint32_t SD_CARD_CHECK_MS = 2000;  // 止めている間に、カードが差さっているかを確かめる間隔 [ms]
+constexpr uint32_t SD_CARD_RETRY_MS = 5000;  // カードが無いとき、差されたかを確かめる間隔 [ms]
+
+// loop から毎回呼ぶ: 記録していない間の抜き差しに気づく（csi-node の poll_card と同じ形・2026-12-31）。
+// 抜けていれば「カードなし」にし、差されたら付け直す
+static void sd_poll_card() {
+  static uint32_t s_check_ms = 0;
+  if (g_sd_recovering || sd_log::recording()) return;
+  const bool had = sd_log::status().mounted;
+  if (millis() - s_check_ms < (had ? SD_CARD_CHECK_MS : SD_CARD_RETRY_MS)) return;
+  const uint32_t t0 = millis();
+  if (!had || !sd_log::card_present()) {
+    // 抜けたときも付け直してみる（すぐ差し直した・一度だけ答えなかった場合は、そのまま使える）
+    const bool ok = sd_log::remount();
+    if (ok || had) {
+      note_printf("# sd card %s dur_ms=%lu free_mb=%llu\n", ok ? "mounted" : "removed",
+                  (unsigned long)(millis() - t0),
+                  (unsigned long long)(ok ? sd_log::status().free_bytes / BYTES_PER_MIB : 0));
+    }
+  }
+  s_check_ms = millis();
+}
+
 // loop から毎回呼ぶ: 今のファイルを開いてから g_sd_rotate_sec たったら、次の通し番号のファイルに切り替える。
 static void sd_poll_rotate() {
   if (g_sd_rotate_sec == 0 || !sd_log::recording() || sd_log::failed()) return;
@@ -2324,7 +2349,6 @@ static void sd_ls() {
   note_printf("# sd ls done\n");
 }
 
-constexpr uint64_t BYTES_PER_MIB = 1024ULL * 1024ULL;  // [byte]（SDRM の応答の単位）
 
 // 消した後に、ファイルの大きさと消す前後の空き [MiB] を返す（freed_mb = 増えた空き。bytes より明らかに
 // 少なければ、空きの数えがずれている。2026-10-10）
@@ -2654,22 +2678,7 @@ static void update_led() {
 #if CSI_M5_LCD
 // 液晶: 受信レートの目安 [Hz]（送信機は 100 Hz）。下回ったら注意、0 なら異常の色にする
 constexpr float LCD_RATE_WARN_HZ = 50.0f;
-constexpr uint32_t SEC_PER_MIN = 60;
-constexpr uint32_t SEC_PER_HOUR = 3600;
-constexpr double BYTES_PER_MB = 1048576.0;
-constexpr double BYTES_PER_GB = 1073741824.0;
-constexpr uint64_t LCD_GB_FROM_BYTES = 1000ULL * 1048576ULL;  // これ以上は GB で出す（行に収まるように）
 
-// 量を "45.1M" / "1.23G" の形で書く（液晶の 6 行目。MB = 2^20 byte）。
-static void lcd_format_size(char *out, size_t n, uint64_t bytes) {
-  if (bytes < LCD_GB_FROM_BYTES) {
-    snprintf(out, n, "%.1fM", bytes / BYTES_PER_MB);
-  } else {
-    snprintf(out, n, "%.2fG", bytes / BYTES_PER_GB);
-  }
-}
-
-// 1 秒ごとの状況を液晶に渡す。欠け率は直近 1 秒と起動からの通算の両方を出す
 // 電源 IC の状態（充電中・満充電・残量）が変わったら # power を書く（1 秒ごとに呼ぶ。2026-10-10）。
 // 電池の電圧は読めない（CsiPower.h）。手元の受信機では電池を外しても値が変わらなかったので、目安として扱う
 static void poll_power() {
@@ -2713,7 +2722,8 @@ static void mark_feedback(bool recorded) {
   csi_lcd_post(st);
 }
 
-static void post_lcd(float rate_hz) {
+// 直近 1 秒の連番の欠け率 [%]（1 秒ごとに 1 回だけ呼ぶ）
+static float loss_last_sec_pct() {
   static uint32_t s_seen = 0;
   static uint32_t s_missing = 0;
   const uint32_t seen = g_seq_seen;
@@ -2722,9 +2732,37 @@ static void post_lcd(float rate_hz) {
   const uint32_t d_missing = missing - s_missing;
   s_seen = seen;
   s_missing = missing;
-  const float loss_1s = d_seen + d_missing > 0 ? 100.0f * d_missing / (d_seen + d_missing) : 0.0f;
-  const float loss_all = seen + missing > 0 ? 100.0f * missing / (seen + missing) : 0.0f;
+  return d_seen + d_missing > 0 ? 100.0f * d_missing / (d_seen + d_missing) : 0.0f;
+}
 
+// 1 秒ごとの表示に使った値（状態が変わったとき、次の 1 秒を待たずに出し直すため）
+static float g_lcd_rate_hz = 0.0f;
+static float g_lcd_loss_pct = 0.0f;
+
+#if CSI_SD
+// SD の行に出す様子。失敗してから立て直しに入るまでの間も、立て直し中として出す
+static csi_text::SdView sd_view(const sd_log::Status &sd) {
+  csi_text::SdView v;
+  v.mounted = sd.mounted;
+  v.recording = sd.recording;
+  v.recovering = g_sd_recovering || (sd.recording && sd.first_error[0] != '\0');
+  v.tries = g_sd_recovering ? g_sd_recover_tries : 0;
+  v.reason = g_sd_recovering ? g_sd_lost_reason : sd.first_error;
+  v.name = sd.name;
+  v.bytes = sd.bytes;
+  v.total_bytes = sd.total_bytes;
+  v.free_bytes = sd.free_bytes;
+  v.card_bytes = sd.card_bytes;
+  v.rows_lost = sd.dropped_lines;
+  return v;
+}
+#endif
+
+// 行の並びと書き方は csi-node の液晶に合わせる（2026-12-31）。
+// 1 記録の経過時間と印（止めている間は MAC）・2 チャンネルと役割・3 受信レートと RSSI・4 欠け・5 SD・6 起動から
+static void post_lcd(float rate_hz, float loss_pct) {
+  g_lcd_rate_hz = rate_hz;
+  g_lcd_loss_pct = loss_pct;
   CsiLcdStatus st = {};
   if (!g_paired) {
     st.level = CSI_LCD_WARN;  // 送信機が決まっていないので何も拾わない（csikit flash で組む）
@@ -2739,9 +2777,11 @@ static void post_lcd(float rate_hz) {
     st.level = CSI_LCD_OK;
     snprintf(st.state, sizeof(st.state), "RX from %s", CSI_PEER_LABEL);
 #if CSI_SD
+    const char *doing = sd_log::recording() ? "REC" : "RX";
+    snprintf(st.state, sizeof(st.state), "%s from %s", doing, CSI_PEER_LABEL);
     // SD を立て直したことがあれば回数を出す（朝に画面で分かるように）
     if (g_sd_recoveries > 0) {
-      snprintf(st.state, sizeof(st.state), "RX from %s R%lu", CSI_PEER_LABEL,
+      snprintf(st.state, sizeof(st.state), "%s from %s R%lu", doing, CSI_PEER_LABEL,
                (unsigned long)g_sd_recoveries);
     }
 #endif
@@ -2750,62 +2790,37 @@ static void post_lcd(float rate_hz) {
   esp_wifi_get_mac(WIFI_IF_STA, mac);
   snprintf(st.lines[0], sizeof(st.lines[0]), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1],
            mac[2], mac[3], mac[4], mac[5]);
-  snprintf(st.lines[1], sizeof(st.lines[1]), "CH %u   %.1f Hz", g_channel, rate_hz);
-#if CSI_SD
-  // 2 行目の右端: このセッションで記録した印の数（押せたかを後から確かめられるように・2026-10-11）
-  if (sd_log::recording() && g_mark_count > 0) {
-    snprintf(st.lines_right[1], sizeof(st.lines_right[1]), "MARK %lu", (unsigned long)g_mark_count);
+  // 出力は送信機のもの（受けたパケットに載っている値）。この機のものと取り違えないように名前を付ける
+  if (rate_hz > 0.0f && g_peer_qdbm_known) {
+    snprintf(st.lines[1], sizeof(st.lines[1]), "CH %u  rx  %s %.1fdBm", g_channel, CSI_PEER_LABEL,
+             g_peer_qdbm / QDBM_PER_DBM);
+  } else {
+    snprintf(st.lines[1], sizeof(st.lines[1]), "CH %u  rx", g_channel);
   }
-#endif
-  snprintf(st.lines[2], sizeof(st.lines[2]), "loss %.1f%%  all %.1f%%", loss_1s, loss_all);
   if (rate_hz > 0.0f) {
-    snprintf(st.lines[3], sizeof(st.lines[3]), "RSSI %d  %s %.1fdBm", (int)g_last_rssi_dbm,
-             CSI_PEER_LABEL, g_peer_qdbm_known ? g_peer_qdbm / QDBM_PER_DBM : 0.0f);
+    snprintf(st.lines[2], sizeof(st.lines[2]), "recv %.0f Hz  RSSI %d", rate_hz, (int)g_last_rssi_dbm);
   } else {
-    snprintf(st.lines[3], sizeof(st.lines[3]), "RSSI --  %s --", CSI_PEER_LABEL);
+    snprintf(st.lines[2], sizeof(st.lines[2]), "recv 0 Hz  RSSI --");
   }
-  snprintf(st.lines[4], sizeof(st.lines[4]), "drop %lu  relay %lu/%lu", (unsigned long)g_dropped,
-           (unsigned long)g_relay_ok, (unsigned long)g_relay_err);
+  snprintf(st.lines[3], sizeof(st.lines[3]), "loss %.1f%%  drop %lu", loss_pct, (unsigned long)g_dropped);
+  csi_lcd_format_uptime(st.lines[5], sizeof(st.lines[5]), millis());
 #if CSI_SD
-  // 6 行目: SD の状態（記録中 = REC と名前・量、取りこぼしがあれば DROP、カードに書けなければ SD ERR）。
-  // 記録中は 5 行目の右端に経過時間（HH:MM:SS）を出し、経過と 6 行目を赤字にする（2026-10-08: 量が増えると
-  // 経過が 6 行目からはみ出していた）
   const sd_log::Status sd = sd_log::status();
-  if (g_sd_recovering) {
-    // 立て直し中: 試した回数と、書けなくなった理由
-    snprintf(st.lines[5], sizeof(st.lines[5]), "SD RETRY %lu %.12s", (unsigned long)g_sd_recover_tries,
-             g_sd_lost_reason);
-    st.line_fg[5] = CSI_LCD_TEXT_RED;
-    st.level = CSI_LCD_ERROR;
-    snprintf(st.state, sizeof(st.state), "SD RECOVERING");
-  } else if (!sd.mounted) {
-    snprintf(st.lines[5], sizeof(st.lines[5]), "SD none");
-  } else if (sd.recording) {
-    const uint32_t sec = (millis() - sd.started_ms) / 1000;
-    snprintf(st.lines_right[4], sizeof(st.lines_right[4]), "%02lu:%02lu:%02lu",
-             (unsigned long)(sec / SEC_PER_HOUR), (unsigned long)(sec % SEC_PER_HOUR / SEC_PER_MIN),
-             (unsigned long)(sec % SEC_PER_MIN));
-    st.line_right_fg[4] = CSI_LCD_TEXT_RED;
-    st.line_fg[5] = CSI_LCD_TEXT_RED;
-    if (sd.first_error[0] != '\0') {
-      // カードに書けていない。REC のままだと気づけない（2026-10-07 の夜）ので、帯も赤にする
-      snprintf(st.lines[5], sizeof(st.lines[5]), "SD ERR %.12s", sd.first_error);
-      st.level = CSI_LCD_ERROR;
-      snprintf(st.state, sizeof(st.state), "SD ERROR");
-    } else if (sd.dropped_lines > 0) {
-      snprintf(st.lines[5], sizeof(st.lines[5]), "REC %.5s DROP %lu", sd.name,
-               (unsigned long)sd.dropped_lines);
-    } else {
-      // 今のファイル・その量・セッション全体の量（2026-10-09: ファイルを 1 時間ごとに切り替えるため）。
-      // 赤字と経過時間で記録中と分かるので REC は省く（Font4 で最長 279 px・幅は 304 px）
-      char file_size[12];
-      char total_size[12];
-      lcd_format_size(file_size, sizeof(file_size), sd.bytes);
-      lcd_format_size(total_size, sizeof(total_size), sd.total_bytes);
-      snprintf(st.lines[5], sizeof(st.lines[5]), "%.5s %s all %s", sd.name, file_size, total_size);
+  const csi_text::SdView view = sd_view(sd);
+  if (sd.recording) {
+    // 書けていないときは REC と出さない（REC のままだと気づけない・2026-10-07 の夜）
+    char hms[16];
+    csi_text::format_hms(hms, sizeof(hms), (millis() - sd.started_ms) / csi_text::MS_PER_SEC);
+    snprintf(st.lines[0], sizeof(st.lines[0]), "%s %s", view.recovering ? "TIME" : "REC", hms);
+    if (!view.recovering) st.line_fg[0] = CSI_LCD_TEXT_RED;
+    if (g_mark_count > 0) {
+      snprintf(st.lines_right[0], sizeof(st.lines_right[0]), "MARK %lu", (unsigned long)g_mark_count);
     }
-  } else {
-    snprintf(st.lines[5], sizeof(st.lines[5]), "SD idle %.1fGB", sd.free_bytes / 1073741824.0);
+  }
+  if (csi_text::format_sd(st.lines[4], sizeof(st.lines[4]), view)) st.line_fg[4] = CSI_LCD_TEXT_RED;
+  if (view.recovering) {
+    st.level = CSI_LCD_ERROR;
+    snprintf(st.state, sizeof(st.state), g_sd_recovering ? "SD RECOVERING" : "SD ERROR");
   }
   // 時刻は状態の帯の右端に常に出す（記録中は 6 行目が量と経過で埋まり、見えなくなっていた・2026-10-08）
   if (g_time_known) {
@@ -2817,14 +2832,27 @@ static void post_lcd(float rate_hz) {
   } else {
     snprintf(st.state_right, sizeof(st.state_right), "--:--");
   }
-#else
-  csi_lcd_format_uptime(st.lines[5], sizeof(st.lines[5]), millis());
 #endif
   g_lcd_last = st;
   g_lcd_have = true;
   apply_mark_overlay(st);
   csi_lcd_post(st);
 }
+
+#if CSI_SD
+// 記録の開始・停止・立て直し・カードの抜き差しが起きたら、次の 1 秒を待たずに画面に出す
+static void refresh_lcd_if_changed() {
+  static bool s_recording = false;
+  static bool s_recovering = false;
+  static bool s_mounted = false;
+  const sd_log::Status sd = sd_log::status();
+  if (sd.recording == s_recording && g_sd_recovering == s_recovering && sd.mounted == s_mounted) return;
+  s_recording = sd.recording;
+  s_recovering = g_sd_recovering;
+  s_mounted = sd.mounted;
+  post_lcd(g_lcd_rate_hz, g_lcd_loss_pct);
+}
+#endif
 #endif
 
 // ---- 状況報告と命令の受け付け -------------------------------------------------
@@ -2842,6 +2870,10 @@ void loop() {
   poll_buttons();
   sd_poll_recover();
   sd_poll_rotate();
+  sd_poll_card();
+#endif
+#if CSI_M5_LCD && CSI_SD
+  refresh_lcd_if_changed();
 #endif
   service_pico();
   send_keepalive();
@@ -2908,7 +2940,7 @@ void loop() {
   }
 #endif
 #if CSI_M5_LCD
-  post_lcd(rate_hz);
+  post_lcd(rate_hz, loss_last_sec_pct());
 #endif
   s_last_matched = matched;
   s_last_ms = now_ms;

@@ -748,9 +748,10 @@ static void post_lcd(uint32_t seq, float rate_hz, uint32_t send_err, uint32_t er
   esp_wifi_get_mac(WIFI_IF_STA, mac);
   snprintf(st.lines[0], sizeof(st.lines[0]), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1],
            mac[2], mac[3], mac[4], mac[5]);
-  snprintf(st.lines[1], sizeof(st.lines[1]), "CH %u   %.1f Hz", g_channel, rate_hz);
-  snprintf(st.lines[2], sizeof(st.lines[2]), "TXP %.1f dBm%s", g_tx_qdbm / QDBM_PER_DBM,
-           g_txp_trial ? "  TRIAL" : "");
+  // 行の並びと書き方は csi-node の液晶に合わせる（2026-12-31）
+  snprintf(st.lines[1], sizeof(st.lines[1]), "CH %u  tx%s", g_channel, g_txp_trial ? "  TRIAL" : "");
+  snprintf(st.lines_right[1], sizeof(st.lines_right[1]), "%.1fdBm", g_tx_qdbm / QDBM_PER_DBM);
+  snprintf(st.lines[2], sizeof(st.lines[2]), "send %.0f Hz", rate_hz);
   snprintf(st.lines[3], sizeof(st.lines[3]), "seq %lu  err %lu/%lu", (unsigned long)seq,
            (unsigned long)send_err, (unsigned long)cb_fail);
   if (g_ctrl_rx == 0) {
