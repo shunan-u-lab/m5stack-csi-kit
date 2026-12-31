@@ -16,6 +16,8 @@ uv run csikit doctor                           # 実機の点検
 uv run csikit channel 6 / txpower 8 / unpair    # 受信機経由で 2 台に命令（src/csikit/control.py）
 uv run csikit flash --group / mesh status       # グループの登録・様子（src/csikit/group.py・mesh.py）
 uv run csikit mesh add / replace / remove      # 1 台だけつないで足す・交換・外す（ほかへは電波で伝わる）
+uv run csikit mesh set txpower 8 --node N2     # つないだ機の設定（--all で全機。一覧は firmware/csi-node/README.md）
+uv run csikit mesh swap N1 N3                  # 機番号の入れ替え（全機をつなぐ）
 uv run csikit mesh start / stop / mark / check  # 全機の SD の記録・印・照合（src/csikit/mesh.py・reception.py）
 uv run csikit place new / show / set           # 機を置いた場所（src/csikit/place.py・layout.py。ADR 0011）
 uv run csikit merge <sid>                      # 全機の記録を 1 つの表にまとめて照合（src/csikit/merge.py）
@@ -64,7 +66,7 @@ docs/decisions/   設計判断の記録（ADR・書き換えない）
   （例: 「`doctor` の『組』の行は `src/csikit/doctor.py` が `WHO` の `paired=` を読んで出している」）
 - 対応するチュートリアルの節を示す（例: 「これは `docs/tutorial/02_connect_boards.md` の doctor の読み方」）。命令の意味が分からないと言われたら、まずその章を案内する
 - **次の操作は、本人の確認を取ってから行う**（元に戻せない・基板の中身が変わる）:
-  `csikit flash`（書き込み。元の中身と Wi-Fi の設定が消える）・`csikit unpair`（組を消す。`PAIRCLEAR`）・
+  `csikit flash`（書き込み。元の中身と Wi-Fi の設定が消える）・`csikit unpair`（組を消す。`PAIRCLEAR`。`--port` が無いと、つないだ全機が消える）・`csikit mesh swap / remove / replace`（登録が変わる）・
   組ませ直し・`scripts/sd_fetch.py rm`（SD のファイルを消す）・`scripts/sd_fetch.py wifi`
 - 本人が「自分で打ちたい」「教えて」と言ったら、答えを先に全部書かず、本人が打てる 1 行の命令と、見るべき表示を示す
 - 鍵・`PAIRSET` の行・実機の MAC・周りの SSID/BSSID・Wi-Fi のパスワードを、画面への出力・ファイル・コミットに出さない。

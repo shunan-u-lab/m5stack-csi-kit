@@ -15,7 +15,9 @@ uv run csikit mesh add                            # つないだ 1 台をグル�
 uv run csikit mesh replace N2                     # つないだ 1 台を、N2 と交換する
 uv run csikit mesh remove N3                      # N3 をグループから外す
 uv run csikit channel 6                           # 全機のチャンネルを変える（全機が了解したときだけ）
-uv run csikit mesh role tx --port /dev/ttyACM1    # その 1 台は送るだけにする（rx = 受けるだけ、both = 両方）
+uv run csikit mesh swap N1 N3                     # N1 と N3 の番号を入れ替える（全機をつなぐ）
+uv run csikit mesh set role tx --node N2          # つないだ N2 は送るだけにする（rx = 受けるだけ、both = 両方）
+uv run csikit mesh set txpower 8 --all            # つないだ全機の送信出力を変える（下の「設定の一覧」）
 uv run csikit mesh start                          # 全機の SD の記録を始める（PC の日時も教える）
 uv run csikit mesh mark door                      # 全機の記録に印を付ける
 uv run csikit mesh stop                           # 全機の SD の記録を止める
@@ -24,7 +26,7 @@ uv run python scripts/sd_fetch.py --port /dev/ttyACM0 --label empty get --all   
 uv run csikit mesh check data/raw/<記録>.csv …    # 無い行の理由を数える
 uv run csikit merge                               # まとめられる記録（sid）の一覧
 uv run csikit merge <sid>                         # 全機のファイルを、時計を合わせて 1 つの表にまとめ、照合する
-uv run csikit unpair                              # 登録（鍵）を消す（人に渡す前に）
+uv run csikit unpair --port /dev/ttyACM0          # その 1 台の登録（鍵）を消す（--port が無ければ、つないだ全機）
 ```
 
 - 書き込むと、基板の元の中身・1 対 1 の組・Wi-Fi の設定は消えます
@@ -38,11 +40,44 @@ uv run csikit unpair                              # 登録（鍵）を消す（�
   1 台だけつないでもかまいません。つないでいない機は一覧に残ります。新しいグループにするときだけ `--new-key` を付けます
 - **足す・交換する:** その 1 台だけを USB でつなぎます。ほかの機には電波で伝わり、1 回ずつ再起動して新しい一覧になります。
   グループの控えが PC に 2 つ以上あり、ほかの機をつないでいないときは、`--gid <番号>` で選びます
+- **番号を入れ替える:** `csikit mesh swap N1 N3`。グループの全機を USB でつなぎます。鍵とグループの番号は変わりません。全機が再起動し、チャンネルは 11 に戻ります。
+  前の記録には前の番号が残ります。置いた場所（`csikit place`）は番号で覚えているので、作り直してください
+- **別のグループへ移す:** その機だけを `csikit unpair --port <ポート>` で消してから、`csikit mesh add --port <ポート> --gid <移す先の番号>`
 - **外す:** グループのどれか 1 台をつなぎます。外された機は、登録と鍵を自分で消して電波を止めます
 - **電源を切っていた機**も、電源を入れて電波が届けば自動で追いつきます。`mesh status` に各機の遅れが出ます
 - **記録中**に変えると、記録を止めた後に反映します
 - **失くした機には鍵が残ります。** 残りの全機をつなぎ、`csikit flash --group --pair-only --new-key` で鍵を作り直してください
 - 一覧を変えるのは、最後に登録した PC で行ってください。控えが基板より古いと、書き込む前に止まります
+
+## 設定の一覧
+
+| 設定 | 初期値 | 変え方 | 変わる機 | 再起動の後 |
+|---|---|---|---|---|
+| チャンネル（1〜13） | 11 | `csikit channel 6` | **全機**（電波で伝わる。全機が了解したときだけ） | 残る |
+| 送信出力の上限（2〜20 dBm） | 19.5 dBm | `csikit mesh set txpower 8 …` | つないだ機 | 初期値に戻る |
+| 役割（`both` 送受・`tx` 送るだけ・`rx` 受けるだけ） | `both` | `csikit mesh set role rx …` | つないだ機 | 残る |
+| 保存を省く段（`auto`・`1`・`2`・`4`・`8`。`2` なら 2 周に 1 回だけ残す） | `auto`（台数から決める） | `csikit mesh set step 2 …` | つないだ機 | 初期値に戻る |
+| SD のファイルの形（`pack` 詰めた形・`csv`） | `pack` | `csikit mesh set sdformat csv …` | つないだ機（次のファイルから） | 残る |
+| SD のファイルを切り替える間隔（10〜86400 秒・`0` は切り替えない） | 3600 秒 | `csikit mesh set rotate 600 …` | つないだ機 | 初期値に戻る |
+| 日時 | なし | `csikit mesh start` が PC の日時を教える | **全機**（電波で伝わる） | 消える（ほかの機が知っていれば、すぐ教わる） |
+| NTP に使う Wi-Fi | なし | `scripts/sd_fetch.py --port … wifi --ssid …`（パスワードは入力を求められる） | つないだ 1 台 | 残る |
+| 画面の明るさ（普通 → 暗い → 消灯） | 普通 | C ボタンを 1 秒押し続ける | その機 | 残る |
+| 機番号・グループ | — | `csikit flash --group`・`mesh add / replace / remove / swap` | 上の「書き込み直す・足す…」 | 残る |
+
+`csikit mesh set` は、変える機を最後に付けます。どれか 1 つが必ず要ります。
+
+| 指定 | 変わる機 |
+|---|---|
+| `--node N2` | つないだ N2 だけ |
+| `--port /dev/ttyACM1` | そのポートの 1 台だけ |
+| `--all` | USB でつないだグループの全機。1 台ずつ順に変え、結果を機ごとに出す |
+
+- **`mesh set` の設定は、電波では伝わりません。** 変える機を USB でつないでください。つないでいない機があれば「注意」と出ます
+- 出力は基板が段階に丸めます。応答に出る値が、実際に入った上限です（実測: `8` で 6.75〜7.25、`2` で 0.25〜2.00 dBm。機によって違う）。`20` を指定しても、機によって 17.75〜19.5 dBm になります。初期値に戻すには、その機の電源を入れ直します
+- 記録中は、チャンネル・出力・役割を変えられません。段と切り替えの間隔は変えられますが、記録の途中で条件が変わるので、記録の前に決めてください
+- **再起動で戻る設定は、記録の前にもう一度入れてください。** 出力は `csikit mesh status` に出ます。役割・段は液晶の 2 行目に出ます
+- 登録し直す（`flash --group --pair-only`・`mesh swap`）と、チャンネルは 11 に戻ります。役割・SD の形・Wi-Fi・明るさは残ります
+- **書き込み直す（`flash --group`）と、上の設定はすべて初期値に戻ります。** グループ・鍵・機番号だけは、`csikit` が PC の控えから戻します
 
 ## 記録
 
@@ -67,9 +102,8 @@ uv run csikit unpair                              # 登録（鍵）を消す（�
 - 圏外へ出た機は記録を続け、戻ると合流します。圏外の間に停止されていれば、戻ったときに止まります
 - 記録中に再起動した機は、2〜3 秒で同じ `sid` の新しいファイルに続けます。仲間が見えなければ 1 台で再開し、`REC ALONE` と出ます
 - 日時は 1 台が知れば全機に伝わります（PC の `mesh start`・`record`、または 1 台だけに `sd_fetch.py wifi` で NTP の Wi-Fi を設定）
-- 記録中は、チャンネル・出力・役割を変えられません
 
-SD のファイルは詰めた形式（`S0001.csb`。CSV の約 45 %）で、`sd_fetch.py` が今までと同じ CSV に戻します。SD に CSV のまま書くなら `SDFMT CSV`。
+SD のファイルは詰めた形式（`S0001.csb`。CSV の約 45 %）で、`sd_fetch.py` が今までと同じ CSV に戻します。SD に CSV のまま書くなら `csikit mesh set sdformat csv`。
 
 `mesh check` は、送った機ごとに連番を次のように分けます。「説明のつかない差」が 0 なら、無い行の理由がすべて分かっています。
 
@@ -129,6 +163,8 @@ merge.load_layout("data/processed/<sid>.merged.parquet")   # 当てた配置（�
 ```
 
 ## 命令（921600 bps・応答は `#` 行）
+
+`csikit` が送っている、シリアルの命令です。普段は上の `csikit` の命令を使えば、覚える必要はありません。
 
 | 命令 | 内容 |
 |---|---|

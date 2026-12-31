@@ -6,6 +6,8 @@
 - ``offer_roster``・``wait_roster``: 新しい一覧（機番号と MAC）を 1 台に渡し、
   電波で全機に伝わるのを待つ
 - ``set_duty``: ``ROLE`` を送り、その 1 台が電波を出すか・CSI を出力するかを決める（基板に残る）
+- ``SETTINGS``・``apply``: 1 台ごとの設定（出力・役割・省く段・SD の形式・切り替えの間隔）を変える。
+  電波では伝わらないので、変える機を USB でつなぐ
 
 チャンネルの変更は ``control.set_channel``（全機が了解したときだけ変わる）。
 
@@ -30,6 +32,68 @@ LABEL_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,24}")  # 印のラベル（ファ�
 DEFAULT_LABEL = "mark"
 ROSTER_TIMEOUT_SEC = 20.0  # 新しい一覧が全機に伝わるのを待つ時間 [sec]（反映の再起動を含む）
 ROSTER_POLL_SEC = 1.0  # その間に様子を見る間隔 [sec]
+STEPS = ("auto", "1", "2", "4", "8")  # 保存を省く段（ファームの STEP）
+SD_FORMATS = ("pack", "csv")  # SD に書く形（ファームの SDFMT）
+# SD のファイルを切り替える間隔の範囲 [sec]（ファームの SDROTATE。0 = 切り替えない）
+ROTATE_MIN_SEC = 10
+ROTATE_MAX_SEC = 86400
+
+
+@dataclass(frozen=True)
+class Setting:
+    """1 台ごとの設定 1 つ.
+
+    Attributes:
+        command: 送る命令の名前。
+        check: 値を確かめ、命令の引数にする（受け付けない値は ValueError）。
+        reply: 応答のうち、実際に入った値の欄。
+        unit: 表示の単位。
+        kept: 再起動しても残るか。
+        values: 受け付ける値の説明。
+    """
+
+    command: str
+    check: Callable[[str], str]
+    reply: str
+    unit: str
+    kept: bool
+    values: str
+
+
+def _one_of(choices: tuple[str, ...]) -> Callable[[str], str]:
+    """選ぶ形の値を確かめ、大文字にする."""
+    def check(text: str) -> str:
+        if text.lower() not in choices:
+            raise ValueError(text)
+        return text.upper()
+    return check
+
+
+def _power_arg(text: str) -> str:
+    """送信出力 [dBm]."""
+    dbm = float(text)
+    if not control.TX_POWER_MIN_DBM <= dbm <= control.TX_POWER_MAX_DBM:
+        raise ValueError(text)
+    return f"{dbm:g}"
+
+
+def _rotate_arg(text: str) -> str:
+    """ファイルを切り替える間隔 [sec]."""
+    sec = int(text)
+    if sec != 0 and not ROTATE_MIN_SEC <= sec <= ROTATE_MAX_SEC:
+        raise ValueError(text)
+    return str(sec)
+
+
+SETTINGS = {
+    "txpower": Setting("TXP", _power_arg, "dbm", " dBm", False,
+                       f"{control.TX_POWER_MIN_DBM:g}〜{control.TX_POWER_MAX_DBM:g} [dBm]"),
+    "role": Setting("ROLE", _one_of(DUTIES), "do", "", True, "・".join(DUTIES)),
+    "step": Setting("STEP", _one_of(STEPS), "sd_step", "", False, "・".join(STEPS)),
+    "sdformat": Setting("SDFMT", _one_of(SD_FORMATS), "format", "", True, "・".join(SD_FORMATS)),
+    "rotate": Setting("SDROTATE", _rotate_arg, "sec", " 秒", False,
+                      f"{ROTATE_MIN_SEC}〜{ROTATE_MAX_SEC} [秒]・0（切り替えない）"),
+}
 
 
 @dataclass(frozen=True)
@@ -239,3 +303,29 @@ def set_duty(board: ports.Board, duty: str, opener: ports.Opener = ports.open_no
     if duty not in DUTIES:
         raise control.ControlError(f"役割は {'・'.join(DUTIES)} のどれか: {duty}")
     return control.send(board, f"ROLE {duty.upper()}", opener, clock, sleep)
+
+
+def setting_command(name: str, value: str) -> str:
+    """設定を変える命令の行を作る（送る前に値を確かめる）.
+
+    Raises:
+        control.ControlError: 受け付けない値。
+    """
+    setting = SETTINGS[name]
+    try:
+        return f"{setting.command} {setting.check(value)}"
+    except ValueError as e:
+        raise control.ControlError(f"{name} の値は {setting.values}: {value}") from e
+
+
+def apply(board: ports.Board, name: str, value: str,
+          opener: ports.Opener = ports.open_no_reset,
+          clock: Callable[[], float] = time.monotonic,
+          sleep: Callable[[float], None] = time.sleep) -> control.Reply:
+    """1 台の設定を変える（ほかの機には伝わらない）.
+
+    Raises:
+        control.ControlError: csi-node でない・受け付けない値・応答が無い。
+    """
+    _need_node(board)
+    return control.send(board, setting_command(name, value), opener, clock, sleep)

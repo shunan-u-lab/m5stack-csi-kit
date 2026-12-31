@@ -563,6 +563,15 @@ def expand(tmp: Path, session: str) -> bool:
     return not st.damaged
 
 
+def temp_path(out_dir: Path, label: str, session: str) -> Path:
+    """取り込みの途中のファイルの名前（同時に動く別の取り込みとぶつからない）.
+
+    SD のファイル名はどの機でも S0001 から始まるので、プロセスの番号を入れて分ける
+    （2026-12-31: 3 台から同時に取り込んで、別々の機の中身が 1 つのファイルに混ざった）。
+    """
+    return out_dir / f".{label}-{os.getpid()}-{session}{TMP_SUFFIX}"
+
+
 def output_path(out_dir: Path, label: str, session: str, start: datetime | None,
                 now: datetime, tag: str = "") -> Path:
     """取り込んだファイルの置き場所を決める（上書きしない）.
@@ -896,7 +905,7 @@ def get_files(port: Port, args: argparse.Namespace, now: datetime) -> int:
             failed += 1
             continue
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        tmp = args.out_dir / f".{args.label}-{name}{TMP_SUFFIX}"
+        tmp = temp_path(args.out_dir, args.label, name)
         t0 = time.monotonic()
         try:
             n = fetch(port, name, tmp, progress=_progress)
@@ -955,7 +964,7 @@ def import_dir(args: argparse.Namespace, now: datetime) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     failed = 0
     for src in pending:
-        tmp = args.out_dir / f".{args.label}-{src.name}{TMP_SUFFIX}"
+        tmp = temp_path(args.out_dir, args.label, src.name)
         try:
             shutil.copyfile(src, tmp)
             expand(tmp, src.name)

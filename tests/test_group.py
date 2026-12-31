@@ -268,6 +268,8 @@ def lab(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, FakeDevice
     monkeypatch.setattr(group, "plan", lambda boards, **k: real_plan(
         boards, now=lambda: next(ticks), **k))
     monkeypatch.setattr(group, "with_member", lambda *a: real_with(*a, now=lambda: next(ticks)))
+    real_swapped = group.swapped
+    monkeypatch.setattr(group, "swapped", lambda *a: real_swapped(*a, now=lambda: next(ticks)))
     monkeypatch.setattr(group, "register", lambda boards, g: real_register(
         boards, g, None, opener, identify, clock, clock.sleep))
     real_wait, real_role, real_clear = mesh.wait_roster, pairing.wait_role, pairing.wait_cleared
@@ -377,6 +379,34 @@ def test_cli_remove_can_be_repeated(lab: dict[str, FakeDevice]) -> None:
     assert cli.main(["mesh", "remove", "N3", "--yes"]) == 1
 
 
+def test_cli_swap(lab: dict[str, FakeDevice], capsys: pytest.CaptureFixture[str]) -> None:
+    """2 台の番号だけが入れ替わり、鍵・グループの番号・ほかの機はそのまま。控えも変わる."""
+    gid, key = lab["p0"].gid, lab["p0"].key
+    assert cli.main(["mesh", "swap", "N1", "N3", "--yes"]) == 0
+    assert "place new" in capsys.readouterr().out
+    assert [(d.gid, d.key, d.node) for d in lab.values()] == [
+        (gid, key, 3), (gid, key, 2), (gid, key, 1)]
+    assert group.need(gid).members == {1: M3, 2: M2, 3: M1} == lab["p1"].members
+
+
+def test_cli_swap_refuses(lab: dict[str, FakeDevice], monkeypatch: pytest.MonkeyPatch,
+                          capsys: pytest.CaptureFixture[str]) -> None:
+    """同じ番号・いない番号・記録中・確認で n・全機がつながっていないときは、何も変えない."""
+    before = group.need(lab["p0"].gid)
+    assert cli.main(["mesh", "swap", "N1", "N1", "--yes"]) == 1
+    assert cli.main(["mesh", "swap", "N1", "N9", "--yes"]) == 1
+    lab["p1"].recording = True
+    assert cli.main(["mesh", "swap", "N1", "N3", "--yes"]) == 1
+    assert "記録中" in capsys.readouterr().err
+    lab["p1"].recording = False
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    assert cli.main(["mesh", "swap", "N1", "N3"]) == 1
+    del lab["p1"]
+    assert cli.main(["mesh", "swap", "N1", "N3", "--yes"]) == 1
+    assert "つないでいない機: N2" in capsys.readouterr().err
+    assert group.need(before.gid) == before and lab["p0"].node == 1
+
+
 @pytest.fixture
 def wired(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, FakeDevice]:
     """登録済みの 3 台を cli につなぐ."""
@@ -425,6 +455,78 @@ def test_cli_unpair_clears_the_group(wired: dict[str, FakeDevice]) -> None:
     """Csikit unpair は、csi-node ではグループの登録を消す."""
     assert cli.main(["unpair", "--yes"]) == 0
     assert not any(d.paired for d in wired.values())
+
+
+def test_cli_unpair_one_board(wired: dict[str, FakeDevice],
+                              capsys: pytest.CaptureFixture[str]) -> None:
+    """--port なら、その 1 台の登録だけを消し、グループへの戻し方を出す."""
+    assert cli.main(["unpair", "--port", "p1", "--yes"]) == 0
+    assert [d.paired for d in wired.values()] == [True, False, True]
+    assert "mesh add" in capsys.readouterr().out
+    assert cli.main(["unpair", "--port", "none", "--yes"]) == 1
+
+
+def test_cli_set_one_or_all(wired: dict[str, FakeDevice],
+                            capsys: pytest.CaptureFixture[str]) -> None:
+    """--node・--port は 1 台だけ、--all はつないだ全機。再起動で残るかも伝える."""
+    assert cli.main(["mesh", "set", "txpower", "8", "--node", "N2"]) == 0
+    out = capsys.readouterr().out
+    assert "機 N2（p1）: txpower を 8.00 dBm にしました" in out and "既定に戻ります" in out
+    assert [d.tx_power_dbm for d in wired.values()] == [19.5, 8, 19.5]
+    assert cli.main(["mesh", "set", "sdformat", "CSV", "--port", "p2"]) == 0
+    assert "csv にしました\n再起動しても残ります" in capsys.readouterr().out
+    assert cli.main(["mesh", "set", "role", "rx", "--node", "3"]) == 0
+    assert wired["p2"].duty == "rx" and wired["p0"].duty == "both"
+    assert cli.main(["mesh", "set", "step", "auto", "--all"]) == 0
+    assert "（自動）" in capsys.readouterr().out
+    assert cli.main(["mesh", "set", "rotate", "600", "--all"]) == 0
+    assert [d.settings["SDROTATE"] for d in wired.values()] == ["600"] * 3
+
+
+def test_cli_set_goes_on_after_a_refusal(wired: dict[str, FakeDevice],
+                                         capsys: pytest.CaptureFixture[str]) -> None:
+    """1 台が断っても残りに続け、終了コード 1。つないでいない機があれば知らせる."""
+    wired["p0"].recording = True
+    del wired["p2"]
+    assert cli.main(["mesh", "set", "txpower", "2", "--all"]) == 1
+    got = capsys.readouterr()
+    assert "機 N1（p0）: 断られました" in got.err and "機 N2（p1）" in got.out
+    assert "3 台のうち、つないだ 2 台" in got.err
+    assert wired["p1"].tx_power_dbm == 2
+
+
+@pytest.mark.parametrize(("item", "value"), [
+    ("txpower", "21"), ("txpower", "nan"), ("txpower", "x"), ("role", "no"), ("step", "3"),
+    ("sdformat", "zip"), ("rotate", "5"), ("rotate", "1.5")])
+def test_cli_set_checks_the_value_first(wired: dict[str, FakeDevice], item: str, value: str,
+                                        capsys: pytest.CaptureFixture[str]) -> None:
+    """受け付けない値は、1 台にも送らずに断る."""
+    before = [list(d.received) for d in wired.values()]
+    assert cli.main(["mesh", "set", item, value, "--all"]) == 1
+    assert f"{item} の値は" in capsys.readouterr().err
+    assert [list(d.received) for d in wired.values()] == before
+
+
+def test_cli_set_needs_to_know_the_board(wired: dict[str, FakeDevice],
+                                         capsys: pytest.CaptureFixture[str]) -> None:
+    """いない番号・別々のグループは断る。--gid で決められる。対象の指定は必須."""
+    assert cli.main(["mesh", "set", "txpower", "8", "--node", "N9"]) == 1
+    assert "N9が USB でつながっていません" in capsys.readouterr().err
+    assert cli.main(["mesh", "set", "txpower", "8", "--port", "none"]) == 1
+    wired["p2"].gid = "beef"
+    assert cli.main(["mesh", "set", "txpower", "8", "--all"]) == 1
+    assert "--gid" in capsys.readouterr().err
+    assert cli.main(["mesh", "set", "txpower", "8", "--all", "--gid", "beef"]) == 0
+    assert [d.tx_power_dbm for d in wired.values()] == [19.5, 19.5, 8]
+    with pytest.raises(SystemExit):
+        cli.main(["mesh", "set", "txpower", "8"])
+
+
+def test_cli_txpower_points_to_mesh_set(wired: dict[str, FakeDevice],
+                                        capsys: pytest.CaptureFixture[str]) -> None:
+    """2 台用の txpower をグループの機に使うと、mesh set を案内する."""
+    assert cli.main(["txpower", "8"]) == 1
+    assert "mesh set txpower" in capsys.readouterr().err
 
 
 def test_cli_group_options_need_group(capsys: pytest.CaptureFixture[str]) -> None:

@@ -52,6 +52,7 @@ class FakeDevice:
     no_card: str = "-"  # SD カードの無い機番号
     roster: int = 0  # 一覧の版
     air: list[FakeDevice] = field(default_factory=list, repr=False)  # 電波の届く範囲の機（自分も）
+    settings: dict[str, str] = field(default_factory=dict)  # STEP・SDFMT・SDROTATE で入れた値
     off: bool = False  # 電源が切れている（電波が届かない）
 
     @property
@@ -199,10 +200,28 @@ class FakeDevice:
             return ["# ack cmd=TIME now=2027-01-15T14:00:00.000+09:00"]
         if name in ("MSTART", "MSTOP", "MMARK"):
             return [self.handle_recording(line)]
+        if name in ("TXP", "STEP", "SDFMT", "SDROTATE"):
+            return [self.handle_setting(name, line.split()[1])]
         if name == "ROLE":
             self.duty = line.split()[1].lower()
             return [f"# ack cmd=ROLE do={self.duty}"]
         return [f"# err cmd={name if name.isupper() else '?'} reason=unknown"]
+
+    def handle_setting(self, name: str, value: str) -> str:
+        """1 台ごとの設定に応答する（出力は記録中なら断る）."""
+        if name == "TXP":
+            if self.recording:
+                return "# err cmd=TXP reason=recording"
+            self.tx_power_dbm = float(value)
+            return f"# ack cmd=TXP want_dbm={float(value):.2f} dbm={self.tx_power_dbm:.2f}"
+        self.settings[name] = value
+        if name == "STEP":
+            auto = value == "AUTO"
+            n = "1" if auto else value
+            return f"# ack cmd=STEP step={n} sd_step={n} auto={int(auto)}"
+        if name == "SDFMT":
+            return f"# ack cmd=SDFMT format={value.lower()}"
+        return f"# ack cmd=SDROTATE sec={value}"
 
     def peer_roster(self, node: int) -> str:
         """MSTAT の、他の機の一覧の欄."""

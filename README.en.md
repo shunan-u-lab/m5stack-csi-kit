@@ -133,7 +133,7 @@ Import with `uv run python scripts/sd_fetch.py` (see "SD card" in the [receiver 
 ```sh
 uv run csikit channel 12      # change the channel of both boards (1-13; back to 11 after a restart)
 uv run csikit txpower 8       # change the transmitter's power [dBm] (2-20; rounded to a step; default after a restart)
-uv run csikit unpair          # clear the pairing (peer MAC and key) of the connected boards (before handing them over)
+uv run csikit unpair          # clear the pairing (peer MAC and key) of the connected boards (before handing them over; one board only: --port)
 ```
 
 The receiver passes signed channel and power changes to the transmitter over the air (the transmitter needs no USB).

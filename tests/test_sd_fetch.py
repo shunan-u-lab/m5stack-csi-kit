@@ -584,3 +584,13 @@ def test_import_dir_keeps_same_number_of_other_nodes(tmp_path: Path) -> None:
         assert sf.import_dir(args, datetime(2027, 1, 16)) == 0
     names = sorted(p.name.split("-")[4] for p in (tmp_path / "raw").iterdir())
     assert names == ["N01", "N03"]
+
+
+def test_temp_names_differ_between_processes(tmp_path: Path,
+                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """同じ名前のファイルを 2 つのプロセスで取り込んでも、途中のファイルが重ならない."""
+    first = sf.temp_path(tmp_path, "sd", "S0001.csb")
+    monkeypatch.setattr(sf.os, "getpid", lambda: -1)
+    second = sf.temp_path(tmp_path, "sd", "S0001.csb")
+    assert first != second
+    assert first.name.startswith(".") and first.name.endswith(sf.TMP_SUFFIX)
