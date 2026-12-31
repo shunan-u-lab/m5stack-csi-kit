@@ -2655,7 +2655,9 @@ static void post_lcd(float send_hz, float recv_hz, const float loss_pct) {
   if (csi_text::format_sd(st.lines[4], sizeof(st.lines[4]), node_rec::view())) st.line_fg[4] = CSI_LCD_TEXT_RED;
   csi_lcd_format_uptime(st.lines[5], sizeof(st.lines[5]), millis());
   char iso[40];
-  if (node_time::format_iso(iso, sizeof(iso))) snprintf(st.state_right, sizeof(st.state_right), "%.5s", iso + 11);
+  // 日時を知らない間は --:--（再起動で忘れる。csi-rx と同じ）
+  const bool known = node_time::format_iso(iso, sizeof(iso));
+  snprintf(st.state_right, sizeof(st.state_right), "%.5s", known ? iso + 11 : "--:--");
 #if CSI_NODE_TEST
   static char s_shown[CSI_LCD_STATE_LEN + 1] = "";  // 試験用: 帯の文字が変わった時刻をシリアルで確かめる
   if (strcmp(s_shown, st.state) != 0) {

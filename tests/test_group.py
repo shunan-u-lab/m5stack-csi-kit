@@ -305,7 +305,9 @@ def test_cli_reflash_keeps_the_group(lab: dict[str, FakeDevice],
     """全機でも一部でも、書き込み直すと元の番号・鍵・機番号に戻る。--new-key なら新しくなる."""
     gid, key = lab["p0"].gid, lab["p0"].key
     assert cli.main(["flash", "--group", "--yes"]) == 0
-    assert "引き継ぎます" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "引き継ぎます" in out and "PC の日時を教えました" in out and "wifi --ssid" in out
+    assert any(c.startswith("TIME ") for c in lab["p0"].received)
     assert [(d.gid, d.key, d.node) for d in lab.values()] == [
         (gid, key, 1), (gid, key, 2), (gid, key, 3)]
     n3 = lab.pop("p2")
@@ -512,7 +514,9 @@ def test_cli_unpair_clears_the_group(wired: dict[str, FakeDevice]) -> None:
 def test_cli_unpair_one_board(wired: dict[str, FakeDevice],
                               capsys: pytest.CaptureFixture[str]) -> None:
     """--port なら、その 1 台の登録だけを消し、グループへの戻し方を出す."""
+    wired["p0"].wifi = wired["p1"].wifi = True
     assert cli.main(["unpair", "--port", "p1", "--yes"]) == 0
+    assert not wired["p1"].wifi and wired["p0"].wifi
     assert [d.paired for d in wired.values()] == [True, False, True]
     assert "mesh add" in capsys.readouterr().out
     assert cli.main(["unpair", "--port", "none", "--yes"]) == 1
@@ -609,6 +613,16 @@ def test_cli_start_mark_stop(wired: dict[str, FakeDevice],
     assert cli.main(["mesh", "stop"]) == 0
     assert "返事が無い機番号: 3" in capsys.readouterr().err
     assert cli.main(["mesh", "mark"]) == 1
+
+
+def test_teach_time_uses_seconds_for_the_receiver() -> None:
+    """2 台用の受信機には秒、csi-node にはミリ秒で教える."""
+    for role, digits in (("rx", 10), ("node", 13)):
+        d = FakeDevice(role, M1, key="0" * 32, node=1, members={1: M1})
+        devices = {"p0": d}
+        opener, clock = talk(devices)
+        assert mesh.teach_time(boards_of(devices)[0], opener, clock, clock.sleep).ok
+        assert len(d.received[-1].split()[1]) == digits
 
 
 def test_time_command_has_ms_and_offset() -> None:

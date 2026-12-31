@@ -26,7 +26,7 @@ uv run python scripts/sd_fetch.py --port /dev/ttyACM0 --label empty get --all   
 uv run csikit mesh check data/raw/<記録>.csv …    # 無い行の理由を数える
 uv run csikit merge                               # まとめられる記録（sid）の一覧
 uv run csikit merge <sid>                         # 全機のファイルを、時計を合わせて 1 つの表にまとめ、照合する
-uv run csikit unpair --port /dev/ttyACM0          # その 1 台の登録（鍵）を消す（--port が無ければ、つないだ全機）
+uv run csikit unpair --port /dev/ttyACM0          # その 1 台の登録（鍵）と Wi-Fi の設定を消す（--port が無ければ、つないだ全機）
 ```
 
 - 書き込むと、基板の元の中身・1 対 1 の組・Wi-Fi の設定は消えます
@@ -62,7 +62,7 @@ uv run csikit unpair --port /dev/ttyACM0          # その 1 台の登録（鍵�
 | 保存を省く段（`auto`・`1`・`2`・`4`・`8`。`2` なら 2 周に 1 回だけ残す） | `auto`（台数から決める） | `csikit mesh set step 2 …` | つないだ機 | 初期値に戻る |
 | SD のファイルの形（`pack` 詰めた形・`csv`） | `pack` | `csikit mesh set sdformat csv …` | つないだ機（次のファイルから） | 残る |
 | SD のファイルを切り替える間隔（10〜86400 秒・`0` は切り替えない） | 3600 秒 | `csikit mesh set rotate 600 …` | つないだ機 | 初期値に戻る |
-| 日時 | なし | `csikit mesh start` が PC の日時を教える | **全機**（電波で伝わる） | 消える（ほかの機が知っていれば、すぐ教わる） |
+| 日時 | なし | 登録・`csikit mesh start` のときに PC の日時を教える。知らない間、液晶の時計は `--:--` | **全機**（電波で伝わる） | 消える（ほかの機が知っていれば、すぐ教わる） |
 | NTP に使う Wi-Fi | なし | `scripts/sd_fetch.py --port … wifi --ssid …`（パスワードは入力を求められる） | つないだ 1 台 | 残る |
 | 画面の明るさ（普通 → 暗い → 消灯） | 普通 | C ボタンを 1 秒押し続ける | その機 | 残る |
 | 機番号・グループ | — | `csikit flash --group`・`mesh add / replace / remove / swap` | 上の「書き込み直す・足す…」 | 残る |
@@ -80,7 +80,8 @@ uv run csikit unpair --port /dev/ttyACM0          # その 1 台の登録（鍵�
 - 記録中は、チャンネル・出力・役割を変えられません。段と切り替えの間隔は変えられますが、記録の途中で条件が変わるので、記録の前に決めてください
 - **再起動で戻る設定は、記録の前にもう一度入れてください。** 出力は `csikit mesh status` に出ます。役割・段は液晶の 2 行目に出ます
 - 登録し直す（`flash --group --pair-only`・`mesh swap`）と、チャンネルは 11 に戻ります。役割・SD の形・Wi-Fi・明るさは残ります
-- **書き込み直す（`flash --group`）と、上の設定はすべて初期値に戻ります。** グループ・鍵・機番号だけは、`csikit` が PC の控えから戻します
+- **書き込み直す（`flash --group`）と、上の設定はすべて初期値に戻ります。** グループ・鍵・機番号だけは、`csikit` が PC の控えから戻します。Wi-Fi は入れ直してください（書き込みの最後に命令が出ます）
+- Wi-Fi のパスワードは、基板の中に暗号化せずに置きます。人に渡すときは `csikit unpair` で消してください
 
 ## 記録
 

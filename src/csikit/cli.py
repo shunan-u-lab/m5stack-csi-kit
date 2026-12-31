@@ -200,6 +200,25 @@ def dummy_nodes(gid: str) -> frozenset[int]:
     return saved.dummies if saved is not None else frozenset()
 
 
+def set_clock(board: ports.Board) -> None:
+    """登録の後の再起動で忘れた日時を、PC から教える（できなくても、登録は済んでいるので続ける）."""
+    try:
+        ok = mesh.teach_time(board).ok
+    except (control.ControlError, OSError):
+        ok = False
+    if ok:
+        print("PC の日時を教えました（電源を入れ直すと忘れます）")
+    else:
+        print("注意: 日時を教えられませんでした。液晶の時計が --:-- のままなら "
+              f"uv run python scripts/sd_fetch.py --port {board.port} time", file=sys.stderr)
+
+
+def tell_wifi(port: str) -> None:
+    """書き込みで Wi-Fi の設定が消えたことと、入れ直し方を知らせる."""
+    print("Wi-Fi の設定は、書き込みで消えています。起動のときに時刻を取るなら、入れ直してください: "
+          f"uv run python scripts/sd_fetch.py --port {port} wifi --ssid <Wi-Fi の名前>")
+
+
 def tell_dummy(plan: group.Group) -> None:
     """1 台だけのグループなら、仮の相手が付いていることを知らせる."""
     if plan.dummies:
@@ -266,6 +285,9 @@ def cmd_flash_group(args: argparse.Namespace) -> int:
         print(f"つないでいない {names(away)} は、一覧に残します"
               "（外すなら uv run csikit mesh remove <機番号>）")
         tell_roster(done[0], plan)
+    set_clock(done[0])
+    if not args.pair_only:
+        tell_wifi(done[0].port)
     print("次は uv run csikit mesh status")
     return 0
 
@@ -349,6 +371,7 @@ def cmd_mesh_add(args: argparse.Namespace) -> int:
     print(f"グループ {plan.gid} に N{done.node}（{port}）を登録しました（全 {len(plan.real)} 台）")
     tell_dummy(plan)
     tell_roster(done, plan)
+    set_clock(done)
     if replaced in previous.real and board.mac != previous.real[replaced]:
         print(f"前の N{replaced} は、電源が入って電波が届けば、自分で登録と鍵を消します。"
               "手元に無いなら、残りの全機をつないで "
@@ -415,8 +438,10 @@ def cmd_mesh_swap(args: argparse.Namespace) -> int:
     if not confirm("入れ替えますか", args.yes):
         print("やめました")
         return 1
-    for b in group.register(inside, plan):
+    done = group.register(inside, plan)
+    for b in done:
         print(f"{doctor.board_name(b)}: {b.port}")
+    set_clock(done[0])
     print("入れ替えました。前の記録には、前の番号が残ります。"
           f"チャンネルは {control.HOME_CHANNEL} に戻りました")
     print("置いた場所を登録しているなら、番号が変わったので作り直してください"
@@ -507,6 +532,9 @@ def cmd_flash(args: argparse.Namespace) -> int:
     result = pairing.pair(tx, rx)
     for name, board in (("送信機（T1）", result.tx), ("受信機（R1）", result.rx)):
         print(f"{name}: {board.port}  mac={doctor.mac_text(board.mac)}  fw={board.fw}")
+    set_clock(result.rx)
+    if not args.pair_only:
+        tell_wifi(result.rx.port)
     print("組ませました。次は uv run csikit monitor")
     return 0
 
@@ -805,12 +833,22 @@ def cmd_unpair(args: argparse.Namespace) -> int:
                        "uv run csikit doctor で確認してください")
     for b in boards:
         print(f"{doctor.board_name(b)}: {b.port}  mac={doctor.mac_text(b.mac)}")
-    print("組・グループの登録（相手の MAC と鍵）を消します。消した後は、無線の命令を受け付けません")
+    print("組・グループの登録（相手の MAC と鍵）と、Wi-Fi の設定を消します。"
+          "消した後は、無線の命令を受け付けません")
     if not confirm("消しますか", args.yes):
         print("やめました")
         return 1
     failed = 0
     for b in boards:
+        try:  # 組を消すと再起動するので、先に消す
+            wifi = control.clear_wifi(b)
+        except control.ControlError:
+            wifi = control.Reply(ok=False, fields={})
+        if wifi is not None and not wifi.ok:
+            print(f"{b.port}: Wi-Fi の設定を消せませんでした。設定してあるなら "
+                  f"uv run python scripts/sd_fetch.py --port {b.port} wifi --clear",
+                  file=sys.stderr)
+            failed += 1
         reply = control.unpair(b)
         if reply.ok:
             print(f"{b.port}: 消しました（再起動します）")
@@ -1035,7 +1073,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     place.add_parser(sub)
 
-    p = sub.add_parser("unpair", help="つながっている M5Stack Basic の組（相手の MAC と鍵）を消す")
+    p = sub.add_parser(
+        "unpair",
+        help="つながっている M5Stack Basic の組（相手の MAC と鍵）と Wi-Fi の設定を消す")
     p.add_argument("--port", help="この 1 台だけ消す（既定: つないだ全機）")
     p.add_argument("--yes", action="store_true", help="確認を聞かない")
     p.set_defaults(func=cmd_unpair)

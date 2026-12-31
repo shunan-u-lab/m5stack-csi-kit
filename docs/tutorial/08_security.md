@@ -223,7 +223,7 @@ uv run python -c "import hmac, hashlib; key = bytes(16); [print(n, hmac.new(key,
 | すること | 理由 |
 |---|---|
 | **記録しないときは、送信機の電源を切る** | 電波が出ていなければ、誰にも測られない。いちばん効く |
-| M5Stack Basic を人に渡す・返す前に、組を消す（2 台ともつないで `uv run csikit unpair`） | 鍵は M5Stack Basic の中に**暗号化せずに**置いてある。M5Stack Basic を手にした人は読み出せる |
+| M5Stack Basic を人に渡す・返す前に、組を消す（2 台ともつないで `uv run csikit unpair`） | 鍵と、時刻の取得に使う Wi-Fi の名前・パスワードは、M5Stack Basic の中に**暗号化せずに**置いてある。M5Stack Basic を手にした人は読み出せる。`v0.2.0` からの `unpair` は両方を消す（`v0.1.2` までは Wi-Fi が残るので、`uv run python scripts/sd_fetch.py --port <ポート> wifi --clear` も打つ） |
 | 鍵を見られた・M5Stack Basic をなくしたかもしれないときは、組ませ直す（`uv run csikit flash --pair-only`） | 鍵が新しくなり、古い鍵は使えなくなる |
 | 鍵・`PAIRSET` の行を、画面・スクリーンショット・AI への質問に貼らない | 鍵が漏れると、署名の守りが無くなる |
 | 受信機の Wi-Fi のパスワードは、入力か環境変数で渡す（README の「書き込んで組ませる」） | ファームやリポジトリにパスワードを残さない |
@@ -287,7 +287,7 @@ uv run python -c "print(10 ** (-8.5 / 30))"
 | こんなとき | すること |
 |---|---|
 | 1 台を失くした・盗まれた | 残りの**全機**をつなぎ、`uv run csikit flash --group --pair-only --new-key`。鍵と番号が新しくなり、失くした機は仲間に入れなくなる |
-| 1 台を外して人に渡す | グループの 1 台をつないで `uv run csikit mesh remove N3`。N3 は電波で知らせを受け、自分の鍵を消す。渡す前に、N3 をつないで `doctor` で消えたことを確かめる |
+| 1 台を外して人に渡す | グループの 1 台をつないで `uv run csikit mesh remove N3`。N3 は電波で知らせを受け、自分の鍵を消す。渡す前に、N3 をつないで `doctor` で消えたことを確かめ、Wi-Fi を設定していたなら `uv run csikit unpair --port <ポート>` も打つ |
 | 全機を返す | つないで `uv run csikit unpair`（1 台だけなら `--port <ポート>`） |
 | 記録が終わった | **全機の電源を切る**。どの機も電波を出し続けている |
 

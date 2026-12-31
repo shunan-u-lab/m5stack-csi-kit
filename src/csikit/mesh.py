@@ -210,6 +210,21 @@ def time_command(now: datetime | None = None) -> str:
     return f"TIME {int(t.timestamp() * 1000)} {int(offset.total_seconds()) if offset else 0}"
 
 
+def teach_time(board: ports.Board, opener: ports.Opener = ports.open_no_reset,
+               clock: Callable[[], float] = time.monotonic,
+               sleep: Callable[[float], None] = time.sleep) -> control.Reply:
+    """PC の日時を 1 台に教える（csi-node なら、電波でほかの機にも伝わる）.
+
+    Raises:
+        control.ControlError: 応答が無い。
+    """
+    command = time_command()
+    if board.role == "rx":  # csi-rx は秒で受ける
+        _, ms, offset = command.split()
+        command = f"TIME {int(ms) // 1000} {offset}"
+    return control.send(board, command, opener, clock, sleep)
+
+
 def start(board: ports.Board, opener: ports.Opener = ports.open_no_reset,
           clock: Callable[[], float] = time.monotonic,
           sleep: Callable[[float], None] = time.sleep) -> control.Reply:
