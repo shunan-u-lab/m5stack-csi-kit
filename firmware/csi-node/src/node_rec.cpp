@@ -52,6 +52,7 @@ uint32_t g_recover_next_ms = 0;
 uint32_t g_recover_since_ms = 0;
 uint32_t g_recover_tries = 0;
 uint32_t g_recoveries = 0;  // 起動から立て直した回数
+uint64_t g_lost_bytes = 0;  // この記録で、立て直す前のファイルに書いた量 [byte]
 char g_lost_name[sd_log::NAME_LEN] = "-";
 char g_lost_reason[sd_log::ERROR_LEN] = "-";
 uint32_t g_rotate_sec = ROTATE_SEC_DEFAULT;
@@ -169,6 +170,7 @@ void poll_recover() {
   if (!g_recovering) {
     if (!sd_log::failed()) return;
     const sd_log::Status st = sd_log::status();
+    g_lost_bytes += st.total_bytes;
     begin_recover(st.first_error, st.first_errno);
   }
   if (static_cast<int32_t>(millis() - g_recover_next_ms) < 0) return;
@@ -341,6 +343,8 @@ bool open(uint32_t sid, uint32_t boot, uint8_t node, const char *source, int32_t
   g_node = node;
   g_rows = 0;
   g_rows_lost = 0;
+  g_lost_bytes = 0;
+  g_recover_tries = 0;
   g_rows_on = false;
   // カードが無ければ 1 回だけ付け直してみる（起動の後に差されたカード）。それでも無ければ記録しない
   if (!sd_log::status().mounted && !sd_log::remount()) {
@@ -442,7 +446,23 @@ const char *file_name() {
   return s_name[0] ? s_name : "-";
 }
 
-uint64_t total_bytes() { return sd_log::status().total_bytes; }
+csi_text::SdView view() {
+  static char s_name[sd_log::NAME_LEN];
+  const sd_log::Status st = sd_log::status();
+  memcpy(s_name, st.name, sizeof(s_name));
+  csi_text::SdView v;
+  v.mounted = st.mounted;
+  v.recording = st.recording;
+  v.recovering = g_recovering || (st.recording && sd_log::failed());
+  v.tries = g_recover_tries;
+  v.reason = g_recovering ? g_lost_reason : "";
+  v.name = s_name;
+  v.bytes = st.bytes;
+  v.total_bytes = g_lost_bytes + st.total_bytes;
+  v.free_bytes = st.free_bytes;
+  v.rows_lost = g_rows_lost.load();
+  return v;
+}
 
 bool command(const char *line) {
   if (strcmp(line, "SDLS") == 0) {

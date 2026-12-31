@@ -9,6 +9,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+#include <CsiLcdText.h>
 #include <CsiRecordCore.h>
 
 namespace node_rec {
@@ -40,7 +41,7 @@ Counts counts();
 void poll();             // loop から毎回: 確定・切り替え・立て直し
 void report();           // 1 秒ごと: # sdstat（記録中だけ）
 const char *file_name();
-uint64_t total_bytes();  // このセッションに書いた量 [byte]
+csi_text::SdView view();  // 液晶に出す様子（文字列は次に呼ぶまで有効。loop からだけ呼ぶ）
 
 // SDLS・SDGET・SDRM・SDINFO・SDROTATE・SDEVENTS・SDFMT（と試験用の SDFAULT）なら処理して true
 bool command(const char *line);
