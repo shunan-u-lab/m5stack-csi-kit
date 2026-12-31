@@ -270,6 +270,32 @@ def without(previous: Group, node: int, seen: int = 0) -> Group:
     return replace(previous, members=members, roster=next_roster(previous, seen))
 
 
+def swapped(previous: Group, a: int, b: int, boards: Sequence[ports.Board],
+            now: Callable[[], float] = time.time) -> Group:
+    """2 台の機番号を入れ替えたグループ（番号と鍵はそのまま）.
+
+    全機をつないで登録し直す形だけにする（一部の機だけ番号が変わり、同じ番号の機が 2 台になる間を
+    作らないため）。
+
+    Raises:
+        GroupError: 同じ番号・番号が無い・全機がつながっていない・時計が戻っている。
+    """
+    if a == b:
+        raise GroupError(f"同じ機番号です: N{a}")
+    for node in (a, b):
+        if node not in previous.members:
+            raise GroupError(f"N{node} はグループ {previous.gid} にいません")
+    here = {x.mac for x in boards}
+    if away := [n for n, mac in previous.members.items() if mac not in here]:
+        raise GroupError("入れ替えるときは、グループの全機を USB でつないでください"
+                         f"（つないでいない機: {'・'.join(f'N{n}' for n in away)}）")
+    members = dict(previous.members)
+    members[a], members[b] = members[b], members[a]
+    return replace(previous, members=members,
+                   roster=next_roster(previous, max(x.roster for x in boards)),
+                   boot_init=next_boot_init(boards, previous, now))
+
+
 def plan(boards: Sequence[ports.Board], new_key: bool = False, base: Path | None = None,
          now: Callable[[], float] = time.time, gid: str | None = None) -> Group:
     """つながっている csi-node から、登録する内容を決める（まだ何も書かない）.

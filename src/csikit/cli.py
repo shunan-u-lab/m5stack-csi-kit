@@ -13,11 +13,13 @@
     uv run csikit mesh add                   # つないだ 1 台をグループに足す（ほかへは電波で伝わる）
     uv run csikit mesh replace N2            # つないだ 1 台を、N2 と交換する
     uv run csikit mesh remove N3             # N3 をグループから外す
+    uv run csikit mesh swap N1 N3            # 2 台の機番号を入れ替える（全機をつなぐ）
+    uv run csikit mesh set txpower 8 --all   # つないだ機の設定を変える（1 台なら --node N2）
     uv run csikit mesh start / stop          # 全機の SD の記録を始める / 止める
     uv run csikit mesh mark door             # 全機の記録に印（door）を付ける
     uv run csikit mesh check <記録.csv> …    # 取り込んだ記録の、無い行の理由を数える
     uv run csikit merge [<sid>]              # 同じ記録の全機のファイルを 1 つの表にまとめ、照合する
-    uv run csikit mesh role rx --port …      # その 1 台は電波を出さず、受けるだけにする
+    uv run csikit mesh set role rx --node N3 # その 1 台は電波を出さず、受けるだけにする
 
 ポートは指定しなければ ``WHO`` で探す。どの命令も受信機をリセットしない（record は ``--reset`` を
 付けたときだけリセットする）。record は残りの引数を scripts/capture_csi.py にそのまま渡す
@@ -375,6 +377,85 @@ def cmd_mesh_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mesh_swap(args: argparse.Namespace) -> int:
+    """2 台の機番号を入れ替える（全機を USB でつなぎ、登録し直す）."""
+    boards, _ = ports.find_boards(ports.list_ports())
+    previous = choose_group(args.gid, [b for b in boards if is_grouped(b)])
+    inside = [b for b in boards if is_grouped(b) and b.gid == previous.gid]
+    plan = group.swapped(previous, args.a, args.b, inside)
+    if any(mesh.status(b).recording for b in inside):
+        raise CliError("記録中は変えられません。先に uv run csikit mesh stop")
+    print(f"グループ {plan.gid} の N{args.a} と N{args.b} を入れ替えます"
+          f"（{len(inside)} 台とも再起動します。鍵とグループの番号は変わりません）")
+    if not confirm("入れ替えますか", args.yes):
+        print("やめました")
+        return 1
+    for b in group.register(inside, plan):
+        print(f"{doctor.board_name(b)}: {b.port}")
+    print("入れ替えました。前の記録には、前の番号が残ります。"
+          f"チャンネルは {control.HOME_CHANNEL} に戻りました")
+    print("置いた場所を登録しているなら、番号が変わったので作り直してください"
+          "（uv run csikit place new）")
+    return 0
+
+
+def setting_targets(args: argparse.Namespace) -> list[ports.Board]:
+    """設定を変える機（``--port``・``--node``・``--all`` のどれか）を決める.
+
+    Raises:
+        CliError: 見つからない・2 つ以上のグループがつながっていて決められない。
+    """
+    boards, _ = ports.find_boards(ports.list_ports())
+    joined = [b for b in boards if is_grouped(b)]
+    if args.port is not None:
+        found = [b for b in joined if b.port == args.port]
+        if not found:
+            raise CliError(f"{args.port} は、グループに登録した基板として答えません。"
+                           "uv run csikit doctor で確認してください")
+        return found
+    if args.gid is not None:
+        joined = [b for b in joined if b.gid == args.gid]
+    gids = sorted({b.gid for b in joined})
+    if len(gids) > 1:
+        raise CliError(f"別々のグループの機がつながっています（{', '.join(gids)}）。"
+                       "--gid か --port で指定してください")
+    if args.node is not None:
+        joined = [b for b in joined if b.node == args.node]
+    if not joined:
+        who = "グループの機" if args.node is None else f"N{args.node}"
+        raise CliError(f"{who}が USB でつながっていません（この設定は電波では伝わりません）")
+    return sorted(joined, key=lambda b: b.node)
+
+
+def cmd_mesh_set(args: argparse.Namespace) -> int:
+    """つないだ機の設定を変える（1 台ずつ順に。途中で断られても、残りの機に続ける）."""
+    mesh.setting_command(args.item, args.value)  # 値がおかしければ、1 台にも送らない
+    targets = setting_targets(args)
+    setting = mesh.SETTINGS[args.item]
+    failed = 0
+    for board in targets:
+        name = f"{doctor.board_name(board)}（{board.port}）"
+        try:
+            reply = mesh.apply(board, args.item, args.value)
+        except (control.ControlError, OSError) as e:
+            print(f"{name}: {e}", file=sys.stderr)
+            failed += 1
+            continue
+        if not reply.ok:
+            print(f"{name}: {refused(reply)}", file=sys.stderr)
+            failed += 1
+            continue
+        auto = "（自動）" if reply.fields.get("auto") == "1" else ""
+        value = f"{reply.fields.get(setting.reply)}{setting.unit}{auto}"
+        print(f"{name}: {args.item} を {value} にしました")
+    if failed < len(targets):
+        print("再起動しても残ります" if setting.kept else "再起動すると既定に戻ります")
+    if args.all and len(targets) < targets[0].nodes:
+        print(f"注意: グループの {targets[0].nodes} 台のうち、"
+              f"つないだ {len(targets)} 台だけに送りました", file=sys.stderr)
+    return 1 if failed else 0
+
+
 def cmd_flash(args: argparse.Namespace) -> int:
     """書き込んで組ませる."""
     if args.group:
@@ -650,8 +731,17 @@ def cmd_channel(args: argparse.Namespace) -> int:
     return 0
 
 
+def has_receiver() -> bool:
+    """2 台用の受信機がつながっているか."""
+    return ports.pick_role(ports.find_boards(ports.list_ports())[0], "rx") is not None
+
+
 def cmd_txpower(args: argparse.Namespace) -> int:
     """送信機の出力を変える."""
+    if grouped_node(args.port) is not None and (
+            args.port is not None or not has_receiver()):
+        raise CliError("txpower は 2 台用です。グループの機は "
+                       "uv run csikit mesh set txpower <dBm> --node N2（全機なら --all）")
     rx = receiver(args.port)
     reply = control.set_tx_power(rx, args.dbm)
     if not reply.ok:
@@ -664,8 +754,11 @@ def cmd_txpower(args: argparse.Namespace) -> int:
 
 
 def cmd_unpair(args: argparse.Namespace) -> int:
-    """つながっている M5Stack Basic の組を消す."""
-    boards, _ = ports.find_boards(ports.list_ports())
+    """つながっている M5Stack Basic の組を消す（``--port`` ならその 1 台だけ）."""
+    if args.port is not None:
+        boards = [b] if (b := ports.identify(args.port)) is not None else []
+    else:
+        boards, _ = ports.find_boards(ports.list_ports())
     if not boards:
         raise CliError("WHO に答える M5Stack Basic が見つかりません。"
                        "uv run csikit doctor で確認してください")
@@ -684,7 +777,11 @@ def cmd_unpair(args: argparse.Namespace) -> int:
             failed += 1
             print(f"{b.port}: 消せませんでした（reason={reply.reason}。ファームが古いと"
                   "この命令を知りません）", file=sys.stderr)
-    print("組ませ直すには uv run csikit flash --pair-only")
+    if any(b.role == "node" for b in boards):
+        print("グループに戻すには uv run csikit mesh add（全機なら uv run csikit flash --group "
+              "--pair-only）")
+    else:
+        print("組ませ直すには uv run csikit flash --pair-only")
     return 1 if failed else 0
 
 
@@ -809,14 +906,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="グループの機でも、全機の SD の記録を始めない（USB だけに記録する）")
     p.set_defaults(func=cmd_record, passthrough=True)  # 知らない引数はスクリプトにそのまま渡す
 
-    p = sub.add_parser("channel", help="2 台のチャンネルを変える（受信機から送信機へ無線で伝える）")
+    p = sub.add_parser(
+        "channel", help="2 台（グループなら全機）のチャンネルを変える（無線で伝える）")
     p.add_argument("channel", type=int,
                    help=f"チャンネル（{control.CHANNEL_MIN}〜{control.CHANNEL_MAX}。"
-                        f"再起動すると {control.HOME_CHANNEL} に戻る）")
-    p.add_argument("--port", help="受信機のポート（既定: WHO で探す）")
+                        f"2 台用は再起動で {control.HOME_CHANNEL} に戻り、グループは残る）")
+    p.add_argument("--port", help="受信機か、グループの 1 台のポート（既定: WHO で探す）")
     p.set_defaults(func=cmd_channel)
 
-    p = sub.add_parser("txpower", help="送信機の出力を変える（受信機から無線で伝える）")
+    p = sub.add_parser(
+        "txpower", help="2 台用: 送信機の出力を変える（グループは mesh set txpower）")
     p.add_argument("dbm", type=float,
                    help=f"出力 [dBm]（{control.TX_POWER_MIN_DBM:g}〜{control.TX_POWER_MAX_DBM:g}）")
     p.add_argument("--port", help="受信機のポート（既定: WHO で探す）")
@@ -844,6 +943,23 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--gid", help="グループの番号（既定: つないだ機から決める）")
     m.add_argument("--yes", action="store_true", help="確認を聞かない")
     m.set_defaults(func=cmd_mesh_remove)
+    m = mesh_sub.add_parser("swap", help="2 台の機番号を入れ替える（グループの全機をつなぐ）")
+    m.add_argument("a", type=place.node_number, help="入れ替える機番号（例: N1）")
+    m.add_argument("b", type=place.node_number, help="もう 1 台の機番号（例: N3）")
+    m.add_argument("--gid", help="グループの番号（既定: つないだ機から決める）")
+    m.add_argument("--yes", action="store_true", help="確認を聞かない")
+    m.set_defaults(func=cmd_mesh_swap)
+    m = mesh_sub.add_parser(
+        "set", help="つないだ機の設定を変える（出力・役割・省く段・SD の形式・切り替えの間隔）",
+        epilog="値: " + " / ".join(f"{k} {v.values}" for k, v in mesh.SETTINGS.items()))
+    m.add_argument("item", choices=list(mesh.SETTINGS), help="変える設定")
+    m.add_argument("value", help="新しい値")
+    which = m.add_mutually_exclusive_group(required=True)
+    which.add_argument("--node", type=place.node_number, help="この機番号の 1 台（例: N2）")
+    which.add_argument("--port", help="このポートの 1 台")
+    which.add_argument("--all", action="store_true", help="つないだグループの全機")
+    m.add_argument("--gid", help="グループの番号（別々のグループをつないでいるとき）")
+    m.set_defaults(func=cmd_mesh_set)
     m = mesh_sub.add_parser("start", help="全機の SD の記録を始める")
     m.add_argument("--port", help="つないだ 1 台のポート（既定: WHO で探す）")
     m.set_defaults(func=cmd_mesh_start)
@@ -879,6 +995,7 @@ def build_parser() -> argparse.ArgumentParser:
     place.add_parser(sub)
 
     p = sub.add_parser("unpair", help="つながっている M5Stack Basic の組（相手の MAC と鍵）を消す")
+    p.add_argument("--port", help="この 1 台だけ消す（既定: つないだ全機）")
     p.add_argument("--yes", action="store_true", help="確認を聞かない")
     p.set_defaults(func=cmd_unpair)
     return parser

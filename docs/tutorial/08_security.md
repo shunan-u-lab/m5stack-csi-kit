@@ -288,7 +288,7 @@ uv run python -c "print(10 ** (-8.5 / 30))"
 |---|---|
 | 1 台を失くした・盗まれた | 残りの**全機**をつなぎ、`uv run csikit flash --group --pair-only --new-key`。鍵と番号が新しくなり、失くした機は仲間に入れなくなる |
 | 1 台を外して人に渡す | グループの 1 台をつないで `uv run csikit mesh remove N3`。N3 は電波で知らせを受け、自分の鍵を消す。渡す前に、N3 をつないで `doctor` で消えたことを確かめる |
-| 全機を返す | つないで `uv run csikit unpair` |
+| 全機を返す | つないで `uv run csikit unpair`（1 台だけなら `--port <ポート>`） |
 | 記録が終わった | **全機の電源を切る**。どの機も電波を出し続けている |
 
 **残っている弱点**

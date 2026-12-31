@@ -134,7 +134,7 @@ PC なしで記録するときは、受信機に SD カードを入れて、ボ�
 ```sh
 uv run csikit channel 12      # 2 台のチャンネルを変える（1〜13。再起動すると 11 に戻る）
 uv run csikit txpower 8       # 送信機の出力を変える [dBm]（2〜20。段階に丸められる。再起動すると既定に戻る）
-uv run csikit unpair          # つながっている M5Stack Basic の組（相手の MAC と鍵）を消す（人に渡す前に）
+uv run csikit unpair          # つながっている M5Stack Basic の組（相手の MAC と鍵）を消す（人に渡す前に。1 台だけなら --port）
 ```
 
 チャンネルと出力は、受信機が署名つきの指示を送信機に無線で伝えます（送信機の USB は要りません）。
