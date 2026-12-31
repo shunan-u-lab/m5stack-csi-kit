@@ -43,6 +43,8 @@ char g_role[16] = "";
 char g_version[CSI_LCD_VERSION_LEN + 1] = "";
 uint8_t g_bright_index = 0;
 bool g_display_ready = false;
+constexpr uint16_t COLOR_GROUP = TFT_CYAN;    // グループ番号（状態の帯の緑・黄・赤と重ならない色）
+constexpr int32_t LABEL_GAP_X = 14;           // 機番号とグループ番号の間 [px]
 constexpr uint16_t COLOR_VERSION = 0xBDF7;  // 明るい灰色（版は控えめに）
 
 // 背景色つきで書き、行の残りを塗りつぶす（前の文字が長くても残らない。全体を消さないのでちらつかない）
@@ -61,7 +63,18 @@ void draw_header() {
   g_display.setTextColor(COLOR_TEXT, COLOR_HEADER);
   g_display.setTextDatum(textdatum_t::middle_left);
   g_display.setTextSize(1.25f);
-  g_display.drawString(g_label, MARGIN_X, HEADER_H / 2);
+  // 空白の後ろ（グループ番号）は色を変えて、機番号とひと続きに読めないようにする
+  const char *space = strchr(g_label, ' ');
+  if (space == nullptr) {
+    g_display.drawString(g_label, MARGIN_X, HEADER_H / 2);
+  } else {
+    char name[sizeof(g_label)] = "";
+    memcpy(name, g_label, space - g_label);
+    const int32_t w = g_display.drawString(name, MARGIN_X, HEADER_H / 2);
+    g_display.setTextColor(COLOR_GROUP, COLOR_HEADER);
+    g_display.drawString(space + 1, MARGIN_X + w + LABEL_GAP_X, HEADER_H / 2);
+    g_display.setTextColor(COLOR_TEXT, COLOR_HEADER);
+  }
   g_display.setTextSize(1.0f);
   g_display.setTextDatum(textdatum_t::middle_right);
   if (g_version[0] == '\0') {
