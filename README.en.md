@@ -43,7 +43,7 @@ Group size for `v0.2.0`: **tested on hardware with up to three boards.** The des
 
 - Use the same version for the firmware and the PC-side tools, and read the documentation included in that version
 - Fixes made in later versions are not added to `v0.1.2`
-- `v0.2.0` also contains the two-board firmware, but it has changed since `v0.1.2` and the full two-board workflow has **not been retested on hardware**. For two boards, use `v0.1.2`
+- `v0.2.0` also contains the two-board firmware. Its screen layout now matches `csi-node`, and problems such as missing last lines when an SD recording stops are fixed. Flashing, one-minute recordings and import were tested on hardware (2026-12-31, Linux, [log](docs/test-log/2026-12-31-two-board-firmware-v0.2.0.md), Japanese). Long recordings are **not yet tested**, so `v0.1.2` is still recommended for two boards
 - The firmware of `v0.1.1` and earlier can no longer be built in a fresh environment, because a library it uses was removed from its registry (the released `.bin` files still work).
   `v0.1.2` only changes where that library is downloaded from; its features are the same as `v0.1.1`
 
