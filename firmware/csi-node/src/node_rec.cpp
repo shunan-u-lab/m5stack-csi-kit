@@ -26,6 +26,8 @@ constexpr uint32_t ROTATE_SEC_MIN = 10;
 constexpr uint32_t ROTATE_SEC_MAX = 86400;
 constexpr uint32_t ROTATE_RETRY_MS = 1000;
 constexpr uint32_t RECOVER_RETRY_MS = 5000;    // 付け直しを繰り返す間隔 [ms]
+constexpr uint32_t CARD_CHECK_MS = 2000;   // 待機中に、カードが差さっているかを確かめる間隔 [ms]
+constexpr uint32_t CARD_RETRY_MS = 5000;   // カードが無いとき、差されたかを確かめる間隔 [ms]
 constexpr uint32_t PAUSE_SETTLE_MS = 20;       // シリアルを止めてから、書きかけの行が出終わるまで [ms]
 constexpr uint64_t BYTES_PER_MIB = 1024ULL * 1024ULL;
 constexpr const char *PREFS_NS = "csi_node";
@@ -52,6 +54,7 @@ uint32_t g_recover_next_ms = 0;
 uint32_t g_recover_since_ms = 0;
 uint32_t g_recover_tries = 0;
 uint32_t g_recoveries = 0;  // 起動から立て直した回数
+uint32_t g_card_check_ms = 0;  // 待機中にカードを確かめた時刻 [ms]
 uint64_t g_lost_bytes = 0;  // この記録で、立て直す前のファイルに書いた量 [byte]
 char g_lost_name[sd_log::NAME_LEN] = "-";
 char g_lost_reason[sd_log::ERROR_LEN] = "-";
@@ -417,8 +420,28 @@ void text(const char *text, size_t n) {
 
 Counts counts() { return {g_rows.load(), g_rows_lost.load()}; }
 
+// 記録していない間の抜き差しに気づく。抜けていれば「カードなし」にし、差されたら付け直す
+static void poll_card() {
+  const bool had = sd_log::status().mounted;
+  if (millis() - g_card_check_ms < (had ? CARD_CHECK_MS : CARD_RETRY_MS)) return;
+  const uint32_t t0 = millis();
+  if (!had || !sd_log::card_present()) {
+    // 抜けたときも付け直してみる（すぐ差し直した・一度だけ答えなかった場合は、そのまま使える）
+    const bool ok = sd_log::remount();
+    if (ok || had) {
+      note_printf("# sd card %s dur_ms=%lu free_mb=%llu\n", ok ? "mounted" : "removed",
+                  (unsigned long)(millis() - t0),
+                  (unsigned long long)(ok ? sd_log::status().free_bytes / BYTES_PER_MIB : 0));
+    }
+  }
+  g_card_check_ms = millis();
+}
+
 void poll() {
-  if (!g_open) return;
+  if (!g_open) {
+    poll_card();
+    return;
+  }
   if (g_file_packed) {
     Lock lock;
     if (!g_block.empty() && millis() - g_block_ms >= BLOCK_AGE_MS) emit_block();

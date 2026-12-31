@@ -641,6 +641,15 @@ bool begin(SemaphoreHandle_t bus_lock) {
   return true;
 }
 
+bool card_present() {
+  if (!g_ready || g_accept || !g_status.mounted) return g_status.mounted;
+  if (g_pdrv == 0xFF) return true;  // ドライブ番号が分からなければ、確かめられない
+  lock_bus();
+  const bool ok = (ff_sd_status(g_pdrv) & STA_NOINIT) == 0;
+  unlock_bus();
+  return ok;
+}
+
 bool remount() {
   if (!g_ready || g_accept) return false;
   lock_bus();
