@@ -24,7 +24,8 @@ PROGRAM = r"""
 #include "CsiLcdText.h"
 using namespace csi_text;
 
-// hms <秒> | sd <付いている> <記録中> <立て直し中> <回数> <理由> <今の量> <全体> <空き> <捨てた行> <カード全体>
+// hms <秒> | sd <付いている> <記録中> <立て直し中> <回数> <理由> <今の量> <全体>
+//   <空き> <捨てた行> <カード全体>
 int main(int argc, char **argv) {
   char out[64];
   if (argc == 3 && strcmp(argv[1], "hms") == 0) {
