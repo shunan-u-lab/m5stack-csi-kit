@@ -137,3 +137,37 @@ def test_motion_index_rejects_too_short_and_ignores_overall_gain() -> None:
     amplitude = shape * np.linspace(1.0, 3.0, shape.shape[0])[:, None]  # 全体の強さが上がり続ける
     assert np.allclose(cm.motion_index(cm.shape_of(amplitude), t),
                        cm.motion_index(cm.shape_of(shape), t))
+
+
+def test_mesh_routes_finds_the_moving_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                            capsys: pytest.CaptureFixture[str]) -> None:
+    """9 章の確かめ: 揺れた経路と時刻が分かる。行の足りない秒は出さず、無い経路は断る."""
+    from csikit import io, merge
+
+    routes = load("mesh_routes")
+    rng = np.random.default_rng(0)
+
+    def fake(path: Path, tx: int, rx: int) -> io.RxCapture:
+        if rx == 9:
+            raise ValueError("行がありません")
+        t = np.arange(1000) / 100  # 10 秒・100 Hz
+        amp = 1 + rng.normal(0, 0.01, (1000, 56, 1))
+        if tx == 1:
+            amp[500:600] += rng.normal(0, 0.3, (100, 56, 1))  # 5 秒台だけ揺れる
+        keep = (t < 7) | (t >= 8)  # 7 秒台は 1 発も届かない
+        n = int(keep.sum())
+        zero = np.zeros(n, np.int64)
+        return io.RxCapture(csi=amp[keep].astype(np.complex128), subcarrier_index=np.arange(56),
+                            time_sec=t[keep], seq=np.arange(n), rssi_dbm=zero,
+                            noise_floor_dbm=zero, ltf="htltf")
+
+    monkeypatch.setattr(merge, "load_path", fake)
+    monkeypatch.setattr(routes, "routes_in", lambda path: [(1, 2), (2, 1)])
+    times, index = routes.motion(tmp_path / "x", 1, 2)
+    assert times[int(np.nanargmax(index))] == 5 and np.isnan(index[times == 7]).all()
+    out = tmp_path / "routes.png"
+    assert routes.main(["x", "--save", str(out)]) == 0 and out.stat().st_size > 0
+    text = capsys.readouterr().out
+    assert "N1 → N2" in text and "（5 秒）" in text and "N2 → N1" in text
+    assert routes.main(["x", "--route", "N1-N9"]) == 1
+    assert routes.parse_route("N1-N2") == (1, 2)

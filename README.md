@@ -35,10 +35,12 @@ Wi-Fi CSI を研究する学生が、M5Stack Basic 2 台・PC・USB ケーブル
 | 使い方 | 版 |
 |---|---|
 | **2 台**（送信機 1・受信機 1）で記録する | [`v0.1.2`](https://github.com/shunan-u-lab/m5stack-csi-kit/releases/tag/v0.1.2) |
-| 3 台以上で記録をそろえる | `v0.2.0` で開発する予定（**まだ使えません**。[設計の案](docs/decisions/0010-mesh-group-recording.md)） |
+| 3 台以上で記録をそろえる | `v0.2.0` として `main` で開発中（**まだ公開していません**）。使い方の下書きは [チュートリアル 9 章](docs/tutorial/09_group_recording.md)、設計は [ADR 0010](docs/decisions/0010-mesh-group-recording.md) |
 
 `main` は開発中の内容に変わっていきます。**使うときは、版を指定して取ってください**（下の 1. の命令）。
 `v0.2.0` が出た後も `v0.1.2` は残り、同じ手順で使えます。
+
+`v0.2.0` の台数の目安: **実機で確かめたのは 3 台まで**です。設計上の上限は 16 台で、全機が送って受けるなら 5〜9 台までを勧めます（計算上の目安。4 台以上は未確認）。
 
 - ファームと PC 側の道具は、同じ版に揃えてください。手順書も、その版に入っているものを読んでください
 - 後の版で直した不具合は、`v0.1.2` には入りません
@@ -185,6 +187,7 @@ cap = io.load_rx("data/raw/20260101-120000-empty.csv")   # .csv.zst もそのま
 | SD カードへの記録（受信機） | 元の研究のファームで、SD の CSI 行がシリアルの行と行数・中身・順番とも一致することを確認（[ADR 0006](docs/decisions/0006-sd-card-logging.md)）。このキットのファームでも、約 1 分の記録で 6,299 行の完全な一致と、USB での取り込みを確認（2026-12-29・受信機は M5Stack Gray。[記録](docs/test-log/2026-12-29-m5stack-gray-as-receiver.md)）。長い記録は**未確認** |
 | M5Stack Gray（販売終了） | 1 台を受信機にし、Basic 用の `.bin` のまま約 100 Hz・受信機内の取りこぼし 0 を確認（2026-12-29・[記録](docs/test-log/2026-12-29-m5stack-gray-as-receiver.md)）。送信機としては**未確認** |
 | `csikit monitor / record` | Linux の実機で、受信機をリセットせずに約 100 Hz で表示・記録できることを確認（2026-10-28。このキットのファームで 20 秒の記録の連番の欠けは 3） |
+| 3 台以上のグループ（開発中の `v0.2.0`・`csi-node`） | M5Stack Basic 2 台・Gray 1 台で、100 分の記録の SD の取りこぼし 0・説明のつかない差 0 を確認。5 台・9 台のときに 1 台が受けて書く量も、3 台でまねて 30 分ずつ取りこぼし 0（2026-12-31・Linux・[記録](docs/test-log/2026-12-31-stage5-long-run.md)）。**4 台以上の実機・Windows・Mac は未確認** |
 | CI（Linux・Windows・Mac） | テストとファームのビルドが通ることを確認（Mac は Apple Silicon の runner）。リリースのタグで 3 OS が自動で動く。それ以外は手動で動かす（Linux だけか 3 OS かを選ぶ） |
 
 ## リポジトリの中身
@@ -192,6 +195,7 @@ cap = io.load_rx("data/raw/20260101-120000-empty.csv")   # .csv.zst もそのま
 ```
 firmware/csi-tx/     送信機のファームウェア（命令の一覧は README）
 firmware/csi-rx/     受信機のファームウェア（出力の形式・SD の使い方は README）
+firmware/csi-node/   送受を兼ねる機のファームウェア（3 台以上のグループ用・`v0.2.0` で開発中）
 firmware/shared/     送受で共有する部品（署名・組・液晶・見張り）
 src/csikit/          PC 側（csikit の命令・記録の読み込み・メタデータ）
 scripts/             記録・取り込み・圧縮などの道具
