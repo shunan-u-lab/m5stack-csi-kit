@@ -199,6 +199,28 @@ def test_clocks_agree_and_every_number_is_classified(tmp_path: Path) -> None:
     assert m.unexplained == 0
 
 
+def test_loss_is_shown_per_period(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """欠けが増えた時間帯が分かり、短い記録では出さない."""
+    for sim in make(Plan(missed={(1, 2): set(range(1700, 1800))})).values():  # 始まりから 12〜13 秒
+        sim.save(tmp_path)
+    m = run(tmp_path)
+    assert not any("移り変わり" in x for x in merge.report(m))
+    monkeypatch.setattr(merge, "TREND_US", 10 * merge.US_PER_SEC)
+    m = run(tmp_path)
+    parts = merge.trend_of(route(m, 1, 2), m.length_sec)
+    assert [p[2] for p in parts] == [0, pytest.approx(0.1, abs=0.001), 0]
+    assert parts[-1][:2] == (20, m.length_sec)
+    text = list(merge.report(m))
+    assert "  N1 → N2: 0.0%  10.0%  0.0%" in text
+    assert sum(due for _, due in route(m, 1, 2).trend.values()) == route(m, 1, 2).total
+
+
+def test_short_tail_joins_the_last_period() -> None:
+    """最後の半端は、区切りの半分より短ければ 1 つ前に含め、記録の無い区切りは None."""
+    p = merge.Route(1, 2, trend={0: (10, 100), 2: (0, 90), 3: (9, 10)})
+    assert merge.trend_of(p, 1900.0) == [(0, 600, 0.1), (600, 1200, None), (1200, 1900.0, 0.09)]
+
+
 def test_loss_without_counter_is_unexplained(tmp_path: Path) -> None:
     """計数に無い、失った行は説明のつかない差になる."""
     for sim in make(Plan(lost={(1, 3): {1000, 1001}})).values():

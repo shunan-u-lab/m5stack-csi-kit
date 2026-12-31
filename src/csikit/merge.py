@@ -52,6 +52,7 @@ Mapping = Callable[[F64], F64]
 US_PER_SEC = 1_000_000
 SEND_INTERVAL_US = 10_000  # 100 Hz（受けた記録の無い端を延ばすときだけ使う）
 ROUND_US = 10_000  # 一巡の長さ [us]
+TREND_US = 600 * US_PER_SEC  # 欠けの移り変わりを出す 1 区切りの長さ [us]
 QUIET_US = US_PER_SEC  # 1 発も届かない時間がこれを超えたら、報告に書く [us]
 EDGE_US = 100_000  # 区間の端として数えない幅 [us]
 CUT_US = 3 * US_PER_SEC  # 途切れた所から、一覧を失っていても不思議のない幅 [us]
@@ -590,6 +591,8 @@ class Route:
     gaps: dict[str, int] = field(default_factory=dict)
     tx_known: bool = True  # 送った側の一覧がある
     quiet: list[tuple[str, float, float]] = field(default_factory=list)  # (理由, 始, 終 [us])
+    # 記録の始まりからの区切り（TREND_US ごと）の番号 → (届かない数, 記録していた間の連番の数)
+    trend: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def total(self) -> int:
@@ -805,7 +808,8 @@ def _not_kept(seq: I64, step: I64, turns: tuple[I64, I64]) -> NDArray[np.bool_]:
 
 
 def _classify(p: Route, log: NodeLog, spans: list[_Span], boot: int, seq: I64, at: F64,
-              sent: dict[int, tuple[int, int]] | None, turns: tuple[I64, I64]) -> F64:
+              sent: dict[int, tuple[int, int]] | None, turns: tuple[I64, I64],
+              origin: float) -> F64:
     """1 つの経路・1 つの起動の連番を分けて p に足し、受けた電波の時刻を返す."""
     m = (log.tx == p.tx) & (log.tx_boot == boot)
     row = np.isin(seq, log.seq[m])
@@ -838,7 +842,13 @@ def _classify(p: Route, log: NodeLog, spans: list[_Span], boot: int, seq: I64, a
     p.lost += int((inside & heard & ~row & ~skip).sum())
     p.not_sent += int((inside & unsent).sum())
     p.cut += int((inside & ~heard & ~unsent & shaky).sum())
-    p.missed += int((inside & ~heard & ~unsent & ~shaky).sum())
+    missed = inside & ~heard & ~unsent & ~shaky
+    p.missed += int(missed.sum())
+    part = ((at - origin) // TREND_US).astype(np.int64)
+    for k in np.unique(part[inside]).tolist():
+        here = inside & (part == k)
+        old = p.trend.get(k, (0, 0))
+        p.trend[k] = (old[0] + int((missed & here).sum()), old[1] + int(here.sum()))
     out = ~near
     if not out.any():
         return at[heard]
@@ -968,7 +978,7 @@ def merge(files: dict[int, list[Path]], sid: str) -> Merged:
         for rx in logs:
             if rx != tx:
                 got[tx, rx].append(_classify(paths[tx, rx], logs[rx], spans[rx], boot, seq[keep],
-                                             at[keep], sent, turns))
+                                             at[keep], sent, turns, origin))
         due[tx].append(at)
     for (tx, rx), p in paths.items():
         reports[rx].lost += p.lost
@@ -1341,6 +1351,40 @@ def _layout_lines(m: Merged) -> Iterable[str]:
                    f"（ほかの {s.others} 本の中央値 {s.usual_dbm:.1f} dBm）")
 
 
+def trend_of(p: Route, length_sec: float) -> list[tuple[float, float, float | None]]:
+    """経路の欠けの移り変わり（TREND_US ごと）.
+
+    最後の半端が区切りの半分より短ければ、1 つ前に含める（数が少なく、割合が揺れるため）。
+
+    Args:
+        p: 経路の内訳。
+        length_sec: 記録の長さ [sec]。
+
+    Returns:
+        (始 [sec], 終 [sec], 届かなかった割合) の並び。割合は、その間に記録が無ければ None。
+    """
+    width = TREND_US / US_PER_SEC
+    count = max(1, int(length_sec / width + 0.5))
+    sums = [(0, 0)] * count
+    for k, (missed, due) in p.trend.items():
+        i = min(k, count - 1)
+        sums[i] = (sums[i][0] + missed, sums[i][1] + due)
+    return [(i * width, length_sec if i == count - 1 else (i + 1) * width,
+             missed / due if due else None) for i, (missed, due) in enumerate(sums)]
+
+
+def _trend_lines(m: Merged) -> Iterable[str]:
+    """欠けの移り変わりの行（2 区切りに満たない短い記録では出さない）."""
+    rows = [(p, trend_of(p, m.length_sec)) for p in m.paths if p.total]
+    if not rows or len(rows[0][1]) < 2:
+        return
+    yield (f"届かなかった割合の移り変わり（{TREND_US // US_PER_SEC // 60} 分ごと。"
+           "左が始まり、- は記録が無い）")
+    for p, parts in rows:
+        yield (f"  N{p.tx} → N{p.rx}: "
+               + "  ".join("-" if x is None else f"{x:.1%}" for _, _, x in parts))
+
+
 def report(m: Merged) -> Iterable[str]:
     """人が読む報告の行."""
     start = m.start.isoformat(timespec="milliseconds") if m.start else "日時不明"
@@ -1404,6 +1448,7 @@ def report(m: Merged) -> Iterable[str]:
         for why, a, b in p.quiet:
             lo, hi = (a - m.origin) / US_PER_SEC, (b - m.origin) / US_PER_SEC
             yield f"      {lo:.1f}〜{hi:.1f} 秒（{hi - lo:.1f} 秒間）は 1 発も受けていない: {why}"
+    yield from _trend_lines(m)
     if (turn := m.rounds) is not None:
         yield "一巡（全機が 1 発ずつ送る 10 ms）"
         silent = "・".join(f"N{tx} {n}" for tx, n in sorted(turn.silent.items()))
