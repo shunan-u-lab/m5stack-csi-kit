@@ -781,7 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"受信機の .bin（既定: {flash.default_image('rx')}）")
     p.add_argument("--pair-only", action="store_true", help="書き込まずに組ませ直す")
     p.add_argument("--group", action="store_true",
-                   help="送受を兼ねる csi-node を全機に書き、グループに登録する（v0.2.0 で開発中）")
+                   help="送受を兼ねる csi-node を全機に書き、グループに登録する（3 台以上）")
     p.add_argument("--ports", nargs="+", metavar="PORT",
                    help="--group の対象（既定: M5Stack に見えるポートすべて。機番号はこの順）")
     p.add_argument("--node-bin", type=Path,
